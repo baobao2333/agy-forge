@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Concurrency slot lease manager & top-level saturation probe for Forge.
+
+Maintains up to SOL_MAX_PROCS (default 2) kernel flock leases for openai/gpt-6.2-sol.
+- Top-level AGY checks `bin/sched status --json`: when `saturated == true`
+  (`recommended_dispatch == "agy-subagent"`), AGY dispatches new tasks internally
+  via its own native `invoke_subagent` (Gemini subscription) instead of piling
+  extra tasks onto GPT or calling paid external API keys.
+- Inside Forge (`bin/run` / `bin/batch`), contending rounds wait cleanly on the
+  flock queue (`FORGE_EXEC_SCHED=wait`, or fail-fast exit 75 under `reject`)
+  rather than swapping GPT models on slot saturation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def _sched_dir() -> Path:
+    raw = os.environ.get("FORGE_SCHED_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    forge = Path(__file__).resolve().parent.parent
+    return forge / "logs" / ".sched"
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False)
+            fp.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_occupied_slots(sdir: Path, max_procs: int) -> list[dict]:
+    occupied: list[dict] = []
+    if not sdir.is_dir():
+        return occupied
+    # Scan numbered slot files without calling flock so status never contends with LOCK_NB claimants.
+    slot_files = sorted(sdir.glob("sol-slot-*.lock"))
+    for sf in slot_files:
+        m_num = sf.stem.rsplit("-", 1)[-1]
+        try:
+            slot_no = int(m_num)
+        except ValueError:
+            continue
+        if max_procs > 0 and slot_no > max_procs:
+            continue
+        try:
+            raw = sf.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw:
+                continue
+            meta = json.loads(raw)
+            pid = int(meta.get("pid", 0))
+            if pid <= 0:
+                continue
+            os.kill(pid, 0)
+        except (OSError, ValueError, json.JSONDecodeError, TypeError):
+            continue
+        occupied.append(meta)
+    return occupied
+
+
+def _try_acquire_sol_slot(
+    sdir: Path,
+    max_procs: int,
+    task_id: str,
+    round_no: int,
+    model: str,
+    thinking: str,
+) -> tuple[int | None, int | None]:
+    if max_procs <= 0:
+        return None, None
+    sdir.mkdir(parents=True, exist_ok=True)
+    for slot in range(1, max_procs + 1):
+        lock_path = sdir / f"sol-slot-{slot}.lock"
+        # CRITICAL: Never pass O_TRUNC before acquiring LOCK_EX, or contenders erase active metadata.
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        os.set_inheritable(fd, False)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            continue
+        except OSError:
+            os.close(fd)
+            continue
+        return fd, slot
+    return None, None
+
+
+def _write_slot_meta(fd: int, payload: dict) -> None:
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, data)
+
+
+def _clear_and_close_slot(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _terminate_pgroup(proc: subprocess.Popen, grace_sec: float = 3.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        proc.terminate()
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    sdir = _sched_dir()
+    max_procs = _env_int("SOL_MAX_PROCS", 2)
+    primary = os.environ.get("PI_EXEC_MODEL", "openai/gpt-6.2-sol")
+    sched_mode = os.environ.get("FORGE_EXEC_SCHED", "wait")
+    occupied = _read_occupied_slots(sdir, max_procs)
+    now = int(time.time())
+    for item in occupied:
+        started = int(item.get("started_at", now))
+        item["elapsed_s"] = max(0, now - started)
+    available = max(0, max_procs - len(occupied))
+    saturated = (max_procs <= 0) or (len(occupied) >= max_procs)
+    recommended = "agy-subagent" if saturated else "forge"
+    out = {
+        "sched_mode": sched_mode,
+        "primary_model": primary,
+        "sol_max_procs": max_procs,
+        "occupied_exec_slots": len(occupied),
+        "available_exec_slots": available,
+        "saturated": saturated,
+        "recommended_dispatch": recommended,
+        "slots": occupied,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(
+            f"sched={sched_mode} primary={primary} "
+            f"occupied_exec_slots={len(occupied)}/{max_procs} "
+            f"saturated={str(saturated).lower()} recommended_dispatch={recommended}"
+        )
+        for item in occupied:
+            print(
+                f"  [slot {item.get('slot')}] pid={item.get('pid')} child={item.get('child_pid')} "
+                f"task={item.get('task')} round={item.get('round')} elapsed={item.get('elapsed_s')}s"
+            )
+    return 0
+
+
+def cmd_pick_style(args: argparse.Namespace) -> int:
+    """Return the configured style reviewer model without GPT-to-GPT saturation swapping."""
+    print(args.default_model)
+    return 0
+
+
+def cmd_next_id(args: argparse.Namespace) -> int:
+    """Atomically reserve the next collision-free NNN[-slug] task ID across parallel sessions."""
+    forge = Path(os.environ.get("FORGE_ROOT", "")).resolve() if os.environ.get("FORGE_ROOT") else Path(__file__).resolve().parent.parent
+    sdir = _sched_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "next-id.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = os.pread(fd, 64, 0).decode("utf-8", errors="replace").strip()
+        last_num = int(raw) if raw.isdigit() else 0
+        max_seen = last_num
+        num_re = re.compile(r"^(\d+)(?:$|[^0-9])")
+        stale_secs = max(0, _env_int("NEXT_ID_STALE_SECS", 1800))
+        now_epoch = time.time()
+        tasks_dir = forge / "tasks"
+        if tasks_dir.is_dir():
+            for entry in list(tasks_dir.iterdir()):
+                if not entry.is_dir() or entry.is_symlink() or not num_re.match(entry.name):
+                    continue
+                try:
+                    if (
+                        now_epoch - entry.stat().st_mtime >= stale_secs
+                        and not (forge / "logs" / entry.name).exists()
+                        and not (forge / "worktrees" / entry.name).exists()
+                        and not any(entry.iterdir())
+                    ):
+                        entry.rmdir()
+                except OSError:
+                    continue
+        for sub in ("tasks", "logs"):
+            d = forge / sub
+            if not d.is_dir():
+                continue
+            for entry in d.iterdir():
+                m = num_re.match(entry.name)
+                if m:
+                    max_seen = max(max_seen, int(m.group(1)))
+        next_num = max_seen + 1
+        prefix = f"{next_num:03d}" if next_num < 1000 else str(next_num)
+        slug = (args.slug or "").strip()
+        if slug:
+            slug = re.sub(r"^\d+-+", "", slug)
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug).strip("-")
+        task_id = f"{prefix}-{slug}" if slug else prefix
+        while (forge / "tasks" / task_id).exists() or (forge / "logs" / task_id).exists():
+            next_num += 1
+            prefix = f"{next_num:03d}" if next_num < 1000 else str(next_num)
+            task_id = f"{prefix}-{slug}" if slug else prefix
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{next_num}\n".encode("utf-8"))
+        if (slug and not args.no_mkdir) or args.mkdir:
+            (forge / "tasks" / task_id).mkdir(parents=True, exist_ok=True)
+        print(task_id)
+        return 0
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    sdir = _sched_dir()
+    max_procs = _env_int("SOL_MAX_PROCS", 2)
+    sched_mode = os.environ.get("FORGE_EXEC_SCHED", "wait").strip().lower()
+    slot_enabled = sched_mode not in ("0", "off", "fixed", "false") and not args.fixed
+    sol_model = "openai/gpt-6.2-sol"
+
+    requested_model = args.requested_model
+    primary_thinking = args.thinking or ""
+    avoid_model = args.avoid_model or ""
+    fallback_model = args.fallback_model or ""
+
+    slot_fd: int | None = None
+    slot_no: int | None = None
+    chosen_model = requested_model
+    chosen_thinking = primary_thinking
+    sched_reason = "fixed"
+
+    received_sig: list[int] = []
+    proc_holder: list[subprocess.Popen] = []
+
+    def _handle_sig(signum: int, _frame) -> None:
+        received_sig.append(signum)
+        if proc_holder:
+            _terminate_pgroup(proc_holder[0], grace_sec=2.0)
+
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _handle_sig)
+
+    run_start_mono = time.monotonic()
+
+    try:
+        if avoid_model and chosen_model == avoid_model:
+            if fallback_model and fallback_model != avoid_model:
+                chosen_model = fallback_model
+                chosen_thinking = primary_thinking
+                sched_reason = "transport-failover->fallback"
+            elif sol_model != avoid_model:
+                slot_fd, slot_no = _try_acquire_sol_slot(
+                    sdir, max_procs, args.task, args.round, sol_model, primary_thinking
+                )
+                chosen_model = sol_model
+                chosen_thinking = primary_thinking
+                if slot_fd is not None:
+                    sched_reason = f"transport-failover->sol(slot={slot_no}/{max_procs})"
+                else:
+                    sched_reason = "transport-failover->sol(unslotted)"
+        elif chosen_model == sol_model:
+            if not slot_enabled:
+                sched_reason = "fixed-sol(unslotted)"
+            elif max_procs <= 0:
+                sched_reason = "sol(unslotted)"
+            else:
+                slot_fd, slot_no = _try_acquire_sol_slot(
+                    sdir, max_procs, args.task, args.round, sol_model, primary_thinking
+                )
+                if slot_fd is not None:
+                    sched_reason = f"sol(slot={slot_no}/{max_procs})"
+                elif sched_mode == "reject" and args.round <= 1:
+                    log_path = Path(args.log)
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_path.write_text(
+                        f"GPT_SLOTS_SATURATED: occupied={max_procs}/{max_procs}; "
+                        "switch at top level to AGY native subagent.\n",
+                        encoding="utf-8",
+                    )
+                    if args.meta:
+                        _atomic_write_json(
+                            Path(args.meta),
+                            {
+                                "task": args.task,
+                                "round": args.round,
+                                "requested_model": requested_model,
+                                "model": chosen_model,
+                                "thinking": chosen_thinking,
+                                "sched": f"rejected-saturated(sol_busy={max_procs}/{max_procs})",
+                                "slot": None,
+                                "sol_max_procs": max_procs,
+                                "started_at": int(time.time()),
+                            },
+                        )
+                    return 75
+                else:
+                    wait_start = time.monotonic()
+                    while slot_fd is None:
+                        if received_sig:
+                            return 128 + received_sig[0]
+                        if args.timeout > 0 and (time.monotonic() - run_start_mono) >= args.timeout:
+                            return 142
+                        time.sleep(0.05)
+                        slot_fd, slot_no = _try_acquire_sol_slot(
+                            sdir, max_procs, args.task, args.round, sol_model, primary_thinking
+                        )
+                    waited_s = max(0.0, time.monotonic() - wait_start)
+                    sched_reason = f"sol(waited={waited_s:.1f}s,slot={slot_no}/{max_procs})"
+        else:
+            sched_reason = "explicit-model"
+
+        now_ts = int(time.time())
+        if slot_fd is not None and slot_no is not None:
+            _write_slot_meta(
+                slot_fd,
+                {
+                    "slot": slot_no,
+                    "pid": os.getpid(),
+                    "child_pid": None,
+                    "task": args.task,
+                    "round": args.round,
+                    "model": chosen_model,
+                    "thinking": chosen_thinking,
+                    "started_at": now_ts,
+                },
+            )
+
+        if args.meta:
+            _atomic_write_json(
+                Path(args.meta),
+                {
+                    "task": args.task,
+                    "round": args.round,
+                    "requested_model": requested_model,
+                    "model": chosen_model,
+                    "thinking": chosen_thinking,
+                    "sched": sched_reason,
+                    "slot": slot_no,
+                    "sol_max_procs": max_procs,
+                    "started_at": now_ts,
+                },
+            )
+
+        pi_cmd = ["pi", "-p", "--mode", "json", "--model", chosen_model]
+        if chosen_thinking:
+            pi_cmd.extend(["--thinking", chosen_thinking])
+        if args.session_dir:
+            s_id = args.session_id
+            if not args.fresh_session and chosen_model != requested_model:
+                slug = chosen_model.replace("/", "-").replace(":", "-")
+                s_id = f"{s_id}-{slug}"
+            pi_cmd.extend(["--session-dir", args.session_dir, "--session-id", s_id])
+        pi_cmd.extend(args.pi_args)
+
+        log_path = Path(args.log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with log_path.open("wb") as log_fp:
+            if received_sig:
+                return 128 + received_sig[0]
+            proc = subprocess.Popen(
+                pi_cmd,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            proc_holder.append(proc)
+            if received_sig:
+                _terminate_pgroup(proc, grace_sec=2.0)
+                return 128 + received_sig[0]
+            if slot_fd is not None and slot_no is not None:
+                _write_slot_meta(
+                    slot_fd,
+                    {
+                        "slot": slot_no,
+                        "pid": os.getpid(),
+                        "child_pid": proc.pid,
+                        "task": args.task,
+                        "round": args.round,
+                        "model": chosen_model,
+                        "thinking": chosen_thinking,
+                        "started_at": now_ts,
+                    },
+                )
+            rem_timeout: float | None = None
+            if args.timeout > 0:
+                rem_timeout = max(0.1, args.timeout - (time.monotonic() - run_start_mono))
+            try:
+                rc = proc.wait(timeout=rem_timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_pgroup(proc, grace_sec=2.0)
+                rc = 142
+
+        if received_sig:
+            return 128 + received_sig[0]
+        return rc
+    finally:
+        _clear_and_close_slot(slot_fd)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="sched")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_status = sub.add_parser("status")
+    p_status.add_argument("--json", action="store_true")
+
+    p_style = sub.add_parser("pick-style")
+    p_style.add_argument("--default-model", required=True)
+
+    p_next = sub.add_parser("next-id")
+    p_next.add_argument("slug", nargs="?", default="")
+    p_next.add_argument("--mkdir", action="store_true")
+    p_next.add_argument("--no-mkdir", action="store_true")
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--task", required=True)
+    p_run.add_argument("--round", type=int, required=True)
+    p_run.add_argument("--timeout", type=int, default=1800)
+    p_run.add_argument("--log", required=True)
+    p_run.add_argument("--meta", default="")
+    p_run.add_argument("--requested-model", required=True)
+    p_run.add_argument("--thinking", default="")
+    p_run.add_argument("--overflow-model", default="")
+    p_run.add_argument("--overflow-thinking", default="")
+    p_run.add_argument("--fallback-model", default="")
+    p_run.add_argument("--avoid-model", default="")
+    p_run.add_argument("--fixed", action="store_true")
+    p_run.add_argument("--session-dir", default="")
+    p_run.add_argument("--session-id", default="")
+    p_run.add_argument("--fresh-session", action="store_true")
+    p_run.add_argument("pi_args", nargs=argparse.REMAINDER)
+
+    ns = parser.parse_args()
+    if ns.subcmd == "run" and ns.pi_args and ns.pi_args[0] == "--":
+        ns.pi_args = ns.pi_args[1:]
+
+    if ns.subcmd == "status":
+        return cmd_status(ns)
+    if ns.subcmd == "pick-style":
+        return cmd_pick_style(ns)
+    if ns.subcmd == "next-id":
+        return cmd_next_id(ns)
+    if ns.subcmd == "run":
+        return cmd_run(ns)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

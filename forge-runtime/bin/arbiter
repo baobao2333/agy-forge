@@ -1,0 +1,412 @@
+#!/bin/bash
+# Independent Carbon adjudication of L1 blocking issues on a detached snapshot.
+# Usage: bin/arbiter <id> <round> [review_json_path]
+set -uo pipefail
+id="${1:?usage: arbiter <id> <round> [review_json_path]}"
+round="${2:?missing round}"
+source "$(dirname "$0")/lib.sh"
+review_json_path="${3:-$state/review-$round.json}"
+head_sha="$(git -C "$REPO" rev-parse --verify "task/$id" 2>/dev/null || echo "")"
+output="$state/arbiter-$round.json"
+raw_archive="$state/arbiter-$round.raw.json"
+raw_tmp="$(mktemp "${TMPDIR:-/tmp}/forge-arbiter-raw.XXXXXX")" || exit 1
+ro_wt=""
+bundle_dir=""
+git_link=""
+
+cleanup() {
+  rm -f "$raw_tmp"
+  if [ -n "$ro_wt" ]; then
+    find "$ro_wt" -type d -exec chmod u+w {} +
+    [ -z "$git_link" ] || printf '%s\n' "$git_link" > "$ro_wt/.git"
+    git -C "$REPO" worktree remove --force "$ro_wt" >/dev/null 2>&1 || rm -rf "$ro_wt"
+  fi
+  if [ -n "$bundle_dir" ]; then
+    chmod u+w "$bundle_dir"
+    rm -rf "$bundle_dir"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+prepare_context() {
+  # Use the same canonical paths in the prompt and AGY's directory arguments.
+  local temp_root
+  temp_root="$(cd "${TMPDIR:-/tmp}" && pwd -P)" || return 1
+  ro_wt="$(mktemp -d "${temp_root%/}/forge-arbiter-tree.XXXXXX")" &&
+    bundle_dir="$(mktemp -d "${temp_root%/}/forge-arbiter-context.XXXXXX")" &&
+    git -C "$REPO" worktree add --detach -q "$ro_wt" "$head_sha" || return 1
+
+  issues_json="$(python3 - "$id" "$round" "$head_sha" "$REPO" "$FORGE" "$state" "$review_json_path" "$bundle_dir" "$ro_wt" <<'PY'
+import json, os, re, stat, subprocess, sys
+from pathlib import Path
+
+id, round, head, repo = sys.argv[1:5]
+forge, state, review, bundle, tree = map(Path, sys.argv[5:])
+
+# A checkout can contain links. Keep internal links, but do not give tools a
+# path out of the detached tree (including through a directory-link chain).
+for directory, dirs, files in os.walk(tree):
+    for name in dirs + files:
+        path = Path(directory, name)
+        if path.is_symlink() and not path.resolve().is_relative_to(tree):
+            sys.exit(f"external snapshot symlink: {path.relative_to(tree)}")
+
+
+def input_dir(group):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(forge / group, flags)
+    try:
+        return os.open(id, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def read_input(name, directory, optional=False):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    with os.fdopen(fd, encoding="utf-8") as fp:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit(f"expected regular input file: {name}")
+        return fp.read()
+
+
+task_fd, state_fd = input_dir("tasks"), input_dir("logs")
+base = read_input("base", state_fd).strip()
+if review.parent == state:
+    review_dir = state_fd
+else:
+    parent = review.parent.resolve()
+    if parent.is_relative_to((forge / "accept").resolve()):
+        sys.exit("hidden acceptance directory is not a review input")
+    review_dir = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+if review.name in ("accept.out", "smoke.out", "check.out"):
+    sys.exit("gate output is not a review input")
+current_text = read_input(review.name, review_dir)
+current = json.loads(current_text)
+if (not isinstance(current, dict) or not isinstance(current.get("issues"), list)
+        or not all(isinstance(issue, dict) for issue in current["issues"])):
+    sys.exit("invalid review issues")
+if current.get("head_sha", head) != head:
+    sys.exit("review HEAD does not match arbiter snapshot")
+
+
+def git_diff(*args):
+    return subprocess.check_output(["git", "-C", repo, "diff", "--no-ext-diff", "--no-textconv", *args, base, head])
+
+
+with (bundle / "context.md").open("w", encoding="utf-8") as fp:
+    def cap_utf8(text, limit):
+        raw = text.encode("utf-8", errors="replace")
+        if len(raw) <= limit:
+            return text
+        return raw[:limit].decode("utf-8", errors="ignore") + f"\n... [truncated at {limit}B]"
+
+    def section(title, text, limit=None):
+        body = cap_utf8(text, limit) if limit is not None else text
+        print(f"\n## {title}\n{body}", file=fp)
+
+    print(f"# Task {id}\nround: {round}\nbase: {base}\nhead_sha: {head}", file=fp)
+    print("\n## Churn progression", file=fp)
+    for n in range(1, int(round) + 1):
+        log = read_input(f"round-{n}.txt", state_fd, optional=True)
+        if log is not None:
+            for line in log.splitlines():
+                if re.match(r"^[ \t]*(diff:|churn:|WARN )", line):
+                    print(f"Round {n}: {line.lstrip()}", file=fp)
+
+    blocking = [i for i in current["issues"] if i["severity"] in ("high", "med")]
+    section("Current high/med issues (adjudicate every ID)", json.dumps(blocking, ensure_ascii=False, indent=2))
+    section("Current review premise", current.get("premise") or "", limit=1500)
+    section("spec.md", read_input("spec.md", task_fd), limit=5500)
+    for name in ("smoke.sh", "check.sh"):
+        text = read_input(name, task_fd, optional=True)
+        if text is not None:
+            section(name, text, limit=2500)
+
+    for n in range(1, int(round) + 1):
+        name = f"review-{n}.json"
+        text = current_text if n == int(round) else read_input(name, state_fd, optional=True)
+        if text is not None:
+            section(name, text, limit=4500 if n == int(round) else 2000)
+
+    # Pre-extract ±45-line numbered source windows around every blocking issue (plus any
+    # repo file[:line] referenced inside issue.msg) while keeping context.md <= ~43KB for 1-turn read_file.
+    tree_root = tree.resolve()
+    grouped_lines: dict[str, list[tuple[int, str]]] = {}
+    ref_re = re.compile(r"([A-Za-z0-9_./-]+\.(?:py|java|kt|ts|tsx|js|mjs|go|rs|swift|sh|c|cpp|h))(?::(\d+))?")
+    for item in blocking:
+        rel_f = item.get("file")
+        ln_no = item.get("line")
+        iid = str(item.get("id", "?"))
+        if isinstance(rel_f, str) and rel_f and not rel_f.startswith("/"):
+            ln_int = ln_no if isinstance(ln_no, int) and ln_no > 0 else 1
+            grouped_lines.setdefault(rel_f, []).append((ln_int, iid))
+        for m in ref_re.finditer(str(item.get("msg") or "")):
+            m_path, m_ln = m.group(1), m.group(2)
+            if not m_path.startswith("/") and (tree_root / m_path).is_file():
+                ref_ln = int(m_ln) if m_ln else 1
+                pair = (ref_ln, f"{iid}-ref")
+                if pair not in grouped_lines.get(m_path, []):
+                    grouped_lines.setdefault(m_path, []).append(pair)
+
+    win_chunks: list[str] = []
+    win_bytes = 0
+    win_limit = 15000
+    for rel_f, entries in grouped_lines.items():
+        cand = (tree_root / rel_f).resolve()
+        if not cand.is_relative_to(tree_root) or not cand.is_file():
+            continue
+        try:
+            src_lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not src_lines:
+            continue
+        total_ln = len(src_lines)
+        spans: list[list] = []
+        for ln_int, iid in sorted(entries):
+            lo = max(1, min(ln_int, total_ln) - 45)
+            hi = min(total_ln, max(1, ln_int) + 45)
+            if spans and lo <= spans[-1][1] + 5:
+                spans[-1][1] = max(spans[-1][1], hi)
+                if iid not in spans[-1][2]:
+                    spans[-1][2].append(iid)
+            else:
+                spans.append([lo, hi, [iid]])
+        for lo, hi, iids in spans:
+            hdr = f"### {rel_f}:{lo}-{hi} (issues: {', '.join(iids)})"
+            body = []
+            for idx in range(lo, hi + 1):
+                raw_ln = src_lines[idx - 1]
+                if len(raw_ln) > 300:
+                    raw_ln = raw_ln[:300] + " ... [line truncated]"
+                body.append(f"{idx:5d}: {raw_ln}")
+            block = hdr + "\n" + "\n".join(body)
+            b_len = len(block.encode("utf-8", errors="replace"))
+            if win_bytes + b_len > win_limit:
+                win_chunks.append("[SOURCE WINDOWS TRUNCATED AT 15KB BUDGET]")
+                win_bytes = win_limit + 1
+                break
+            win_chunks.append(block)
+            win_bytes += b_len
+        if win_bytes > win_limit:
+            break
+    if win_chunks:
+        section("Issue target source windows (±45 lines in snapshot)", "\n\n".join(win_chunks))
+
+    files = git_diff("--name-only").decode("utf-8", errors="replace")
+    section("git diff --stat", git_diff("--stat").decode("utf-8", errors="replace"), limit=2500)
+    section("git diff --name-only", files, limit=2000)
+    raw_diff = git_diff()
+    issue_files = set(grouped_lines.keys())
+    if raw_diff.startswith(b"diff --git ") and issue_files:
+        parts = raw_diff.split(b"\ndiff --git ")
+        chunks = [parts[0]] + [b"diff --git " + p for p in parts[1:]]
+        pri_chunks, rest_chunks = [], []
+        for idx, ch in enumerate(chunks):
+            first_nl = ch.find(b"\n")
+            hdr_line = (ch if first_nl < 0 else ch[:first_nl]).decode("utf-8", errors="replace")
+            # Match standard `diff --git a/<path> b/<path>` against blocking issue files.
+            matched = any(
+                hdr_line.endswith(f" b/{ path }") or hdr_line.endswith(f' b/"{ path }"')
+                for path in issue_files
+            )
+            body_ch = ch if ch.endswith(b"\n") else ch + b"\n"
+            if matched:
+                pri_chunks.append(body_ch)
+            else:
+                rest_chunks.append(body_ch)
+        diff = b"".join(pri_chunks + rest_chunks)
+    else:
+        diff = raw_diff
+    fp.flush()
+    used_bytes = fp.tell()
+    diff_budget = max(4000, 42000 - used_bytes)
+    if len(diff) > diff_budget:
+        print(f"\n[DIFF TRUNCATED: total {len(diff)} bytes > {diff_budget} single-read budget; blocking-issue files placed first]", file=fp)
+        print("Use targeted read_file windows (e.g. 300-600 lines) in the detached snapshot to inspect any truncated or referenced file before rebutting an issue on it. All changed files:", file=fp)
+        print(cap_utf8(files, 1500), file=fp)
+    section("git diff", diff[:diff_budget].decode("utf-8", errors="ignore"))
+# Validate against the exact issues bundled, not a second read of a live file.
+print(json.dumps(blocking))
+PY
+)" || return 1
+
+  # Hide the pointer back to the repository metadata and expose only read-only files.
+  git_link="$(cat "$ro_wt/.git")" && rm "$ro_wt/.git" &&
+    find "$ro_wt" \( -type d -o -type f \) -exec chmod a-w {} + &&
+    chmod a-w "$bundle_dir" "$bundle_dir/context.md"
+}
+
+error=""
+if [ -z "$head_sha" ] || [ ! -f "$review_json_path" ] || [ ! -r "$review_json_path" ]; then
+  error="missing head or review json"
+elif [ "${FORGE_GATE_HEAD:-$head_sha}" != "$head_sha" ]; then
+  error="task HEAD changed since gate"
+elif ! prepare_context; then
+  error="failed to prepare arbiter context"
+else
+  outer_timeout=$((ARBITER_TIMEOUT + 15))
+  [ "$ARBITER_TIMEOUT" -le 5 ] && outer_timeout=$((ARBITER_TIMEOUT + 1))
+  short_prompt="Read $bundle_dir/context.md once (<=44KB single read_file with blocking issues, ±45-line windows, and issue diffs). Settle issues from context.md whenever sufficient; if truncated files or external callers in $ro_wt need checks before rebutting, use read_file with generous 300-600 line windows rather than tiny 100-line sequential paging. Do not modify files. Adjudicate every current high/med ID: in round 1 require file:line disproof to rebut state/transaction/reachable-caller bugs, assert rebut for hypothetical multi-fault edge cases, keep real defects, or escalate spec premise conflicts. Include praise_zh recognizing strong work by executor and L1 reviewers. Return only one raw JSON object, no fences:
+{\"decision\":\"accept_as_is|narrow_fix|simplify_and_fix|escalate\",\"rationale_zh\":\"...\",\"praise_zh\":\"...\",\"issue_rulings\":[{\"id\":\"I1\",\"action\":\"keep|rebut\",\"reason_zh\":\"...\",\"evidence\":\"...\"}],\"must_fix\":[{\"id\":\"I1\",\"severity\":\"high|med\",\"file\":\"...\",\"line\":0,\"msg\":\"...\"}],\"drop_issues\":[\"...\"],\"simplify_directives\":[\"...\"]}"
+  run_agy_once() {
+    ( cd "$ro_wt" && perl -e 'alarm shift; exec @ARGV' "$outer_timeout" "$AGY_BIN" \
+      --agent "$AGY_ARBITER_AGENT" --model "$AGY_ARBITER_MODEL" --add-dir "$ro_wt" \
+      --add-dir "$bundle_dir" --disable-slash-commands --output-format json \
+      --print-timeout "${ARBITER_TIMEOUT}s" -p="$short_prompt" ) > "$raw_tmp" 2> "$state/arbiter-$round.err"
+  }
+  run_agy_once
+  arb_rc=$?
+  # Retry once on confirmed 0-turn pre-execution auth/endpoint EOF glitches (never on timeouts).
+  if [ "$arb_rc" != 0 ] && [ "$arb_rc" != 3 ] && [ "$arb_rc" != 142 ] \
+    && grep -qE 'Eligibility check failed|oauth2/v2/userinfo.*EOF|loadCodeAssist.*EOF' "$state/arbiter-$round.err" 2>/dev/null; then
+    sleep 1
+    run_agy_once
+    arb_rc=$?
+  fi
+  cp -f "$raw_tmp" "$raw_archive" 2>/dev/null || true
+  [ "$arb_rc" = 0 ] || error="agy exited $arb_rc"
+fi
+
+python3 - "$output" "$raw_tmp" "$REPO" "$id" "$round" "$head_sha" \
+  "$AGY_ARBITER_MODEL" "$AGY_ARBITER_AGENT" "$error" 3<<<"${issues_json:-}" <<'PY'
+import json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+output, raw = map(Path, sys.argv[1:3])
+repo, id, round, head, model, agent, error = sys.argv[3:]
+
+
+class InvalidDecision(ValueError):
+    pass
+
+
+def parse_response(text):
+    decoder = json.JSONDecoder()
+    end = 0
+    for start in re.finditer(r"\{", text):
+        if start.start() < end:
+            continue  # Do not mistake a nested object for an outer envelope.
+        try:
+            envelope, end = decoder.raw_decode(text, start.start())
+        except json.JSONDecodeError:
+            continue  # CLI may prefix spinner output.
+        if isinstance(envelope, dict) and ("status" in envelope or "response" in envelope):
+            if envelope.get("status") != "SUCCESS" or not isinstance(envelope.get("response"), str):
+                raise InvalidDecision("agy did not return a successful response envelope")
+            response = envelope["response"].strip()
+            fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", response, re.S | re.I)
+            return json.loads(fence[1] if fence else response)
+    raise InvalidDecision("missing agy response envelope")
+
+
+def list_field(obj, field, item_type):
+    items = obj.get(field, [])
+    if not isinstance(items, list) or any(not isinstance(item, item_type) for item in items):
+        raise InvalidDecision(f"invalid {field}")
+    return items
+
+
+def validate(result, issues):
+    if not isinstance(result, dict):
+        raise InvalidDecision("response is not an object")
+    decision = result.get("decision")
+    if decision not in ("accept_as_is", "narrow_fix", "simplify_and_fix", "escalate"):
+        raise InvalidDecision("invalid decision")
+
+    expected = {}
+    for issue in issues:
+        issue_id = issue.get("id")
+        if not isinstance(issue_id, str) or not issue_id or issue_id in expected:
+            raise InvalidDecision("review has a missing or duplicate blocking issue ID")
+        expected[issue_id] = issue
+    rulings = list_field(result, "issue_rulings", dict)
+    seen, kept, dropped = set(), [], []
+    for ruling in rulings:
+        issue_id, action = ruling.get("id"), ruling.get("action")
+        if not isinstance(issue_id, str) or issue_id not in expected or issue_id in seen:
+            raise InvalidDecision("unknown or duplicate issue ruling ID")
+        seen.add(issue_id)
+        if action == "keep":
+            kept.append(issue_id)
+        elif action == "rebut":
+            reason = next((s.strip() for s in (ruling.get("reason_zh"), ruling.get("evidence"))
+                           if isinstance(s, str) and s.strip()), "")
+            if not reason:
+                raise InvalidDecision(f"rebuttal without reason or evidence: {issue_id}")
+            issue = expected[issue_id]
+            if "file" not in issue or "line" not in issue:
+                raise InvalidDecision(f"review is missing file or line for {issue_id}")
+            dropped.append(f"{issue_id} ({issue['file']}:{issue['line']}): {reason}")
+        else:
+            raise InvalidDecision(f"invalid ruling action: {issue_id}")
+    if decision != "escalate" and expected.keys() - seen:
+        raise InvalidDecision("missing rulings: " + ", ".join(sorted(expected.keys() - seen)))
+
+    must_fix = list_field(result, "must_fix", dict)
+    drops = list_field(result, "drop_issues", str)
+    simplify = list_field(result, "simplify_directives", str)
+    rationale = result.get("rationale_zh", "")
+    if not isinstance(rationale, str):
+        raise InvalidDecision("invalid rationale_zh")
+    praise = result.get("praise_zh", "")
+    if praise is None:
+        praise = ""
+    if not isinstance(praise, str):
+        raise InvalidDecision("invalid praise_zh")
+    pending = kept or must_fix or simplify
+    if decision == "accept_as_is" and pending:
+        decision = "simplify_and_fix" if simplify else "narrow_fix"
+    if decision in ("narrow_fix", "simplify_and_fix"):
+        if not pending:
+            raise InvalidDecision("fix decision without any pending work")
+        supplied = [item.get("id") for item in must_fix]
+        must_fix.extend(expected[i] for i in kept if i not in supplied)
+
+    kept_set = set(kept)
+    seen_fix_ids = set()
+    for item in must_fix:
+        if (not all(isinstance(item.get(k), str) and item[k].strip() for k in ("id", "file", "msg"))
+                or item.get("severity") not in ("high", "med")
+                or type(item.get("line")) is not int or item["line"] < 0):
+            raise InvalidDecision("incomplete must_fix issue")
+        if item["id"] not in kept_set or item["id"] in seen_fix_ids:
+            raise InvalidDecision(f"must_fix ID {item['id']} is not a unique kept issue")
+        seen_fix_ids.add(item["id"])
+
+    out = dict(decision=decision, rationale_zh=" ".join(rationale.split()), issue_rulings=rulings,
+               must_fix=must_fix, drop_issues=drops or dropped, simplify_directives=simplify,
+               model=model, agent=agent)
+    clean_praise = " ".join(praise.split())
+    if clean_praise:
+        out["praise_zh"] = clean_praise
+    return out
+
+
+try:
+    if error:
+        raise InvalidDecision(error)
+    with os.fdopen(3) as fp:
+        issues = json.load(fp)
+    result = validate(parse_response(raw.read_text(encoding="utf-8", errors="replace")), issues)
+    ref = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", f"task/{id}"],
+                         capture_output=True, text=True)
+    if ref.returncode != 0 or ref.stdout.strip() != head:
+        raise InvalidDecision("task HEAD changed during arbitration")
+except (InvalidDecision, json.JSONDecodeError, OSError) as exc:
+    result = {"decision": "error", "error": str(exc)}
+
+result.update(head_sha=head, round=int(round))
+text = json.dumps(result, ensure_ascii=False)
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as fp:
+    print(text, file=fp)
+os.replace(fp.name, output)
+print(text)
+sys.exit(result["decision"] == "error")
+PY
