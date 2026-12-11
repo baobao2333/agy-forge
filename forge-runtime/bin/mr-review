@@ -47,14 +47,18 @@ done
 
 REVIEW_MODEL="${PI_MR_REVIEW_MODEL:-openai/gpt-6.2-astra}"
 REVIEW_THINKING="${PI_MR_REVIEW_THINKING:-high}"
+MR_REVIEW_TIMEOUT="${MR_REVIEW_TIMEOUT:-420}"
+MR_REVIEW_RETRIES="${MR_REVIEW_RETRIES:-1}"
 
 WT="$(mktemp -d "${TMPDIR:-/tmp}/forge-mr-review.XXXXXX")"
 DIFF_FILE="$(mktemp "${TMPDIR:-/tmp}/forge-mr-diff.XXXXXX")"
+PROMPT_FILE="$(mktemp "${TMPDIR:-/tmp}/forge-mr-prompt.XXXXXX")"
+OUT_FILE="$(mktemp "${TMPDIR:-/tmp}/forge-mr-out.XXXXXX")"
 PEER_WTS=()
 
 cleanup() {
   git -C "$REPO" worktree remove --force "$WT" >/dev/null 2>&1 || rm -rf "$WT" >/dev/null 2>&1 || true
-  rm -f "$DIFF_FILE" >/dev/null 2>&1 || true
+  rm -f "$DIFF_FILE" "$PROMPT_FILE" "$OUT_FILE" >/dev/null 2>&1 || true
   local entry p_repo p_wt
   for entry in "${PEER_WTS[@]+"${PEER_WTS[@]}"}"; do
     p_repo="${entry%%|*}"
@@ -128,4 +132,21 @@ ${TRUNC_NOTE}
 ## git diff (${BASE_REF}..${HEAD_REF})
 EOF
   head -c 200000 "$DIFF_FILE"
-} | pi -p --no-session --tools read,grep,find,ls --model "$REVIEW_MODEL" --thinking "$REVIEW_THINKING"
+} > "$PROMPT_FILE"
+
+max_attempts=$((1 + MR_REVIEW_RETRIES))
+attempt=1
+while [ "$attempt" -le "$max_attempts" ]; do
+  : > "$OUT_FILE"
+  rc=0
+  perl -e 'alarm shift; exec @ARGV' "$MR_REVIEW_TIMEOUT" \
+    pi -p --no-session --tools read,grep,find,ls --model "$REVIEW_MODEL" --thinking "$REVIEW_THINKING" \
+    < "$PROMPT_FILE" > "$OUT_FILE" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$OUT_FILE" ]; then
+    cat "$OUT_FILE"
+    exit 0
+  fi
+  echo "mr-review: attempt ${attempt}/${max_attempts} failed or timed out (rc=${rc}, timeout=${MR_REVIEW_TIMEOUT}s)" >&2
+  attempt=$((attempt + 1))
+done
+exit 124

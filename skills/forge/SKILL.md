@@ -14,7 +14,7 @@ description: >-
 Workspace: `~/forge` (git repo, `main` branch; external repos supported via `tasks/<id>/repo` and `tasks/<id>/base_ref`).
 Always invoke scripts with `bash`, never `source bin/lib.sh` in `zsh`.
 Default Pi model is `openai/gpt-6.2-sol` (`PI_MODEL` in `~/forge/bin/lib.sh` and `~/.pi/agent/settings.json` — strictly 100% OAuth subscription, never routing through paid `google/*` API keys), with a clear top-level division of labor:
-- **Top-level Plan, Framing, Spec & Concurrency Routing**: **owned exclusively by AGY** (never delegated to Pi). Before dispatching, AGY checks `bash ~/forge/bin/sched status --json`:
+- **Top-level Plan, Framing, Spec & Concurrency Routing**: **owned exclusively by AGY** (never delegated to Pi). Before dispatching, AGY checks `~/forge/bin/sched status --json`:
   - **`saturated == false` (`recommended_dispatch == "forge"`)**: dispatch to `~/forge/bin/run <id>` (`openai/gpt-6.2-sol` at `PI_EXEC_THINKING=xhigh` + `ultrafast`, `SOL_MAX_PROCS=2`).
   - **`saturated == true` (`recommended_dispatch == "agy-subagent"`)**: **switch at the top level in AGY** — execute excess tasks internally via AGY's native `invoke_subagent` (`TypeName: "self"`, `Workspace: "share"` or isolated git worktree) and run `check.sh` directly on AGY's Gemini subscription, rather than swapping GPT models (`Sol -> Astra`) or calling paid external APIs.
 - **Coding Execution & Slot Lease Manager** (`bin/sched` + `bin/run`: `PI_EXEC_MODEL=openai/gpt-6.2-sol`, `PI_EXEC_THINKING=xhigh`, `SOL_MAX_PROCS=2`, `FORGE_EXEC_SCHED=wait`, L0/transport fallback `PI_EXEC_FALLBACK_MODEL=openai/gpt-6.2-astra`): surgical localized coding & test loop in isolated git worktrees. Kernel `flock` leases guard the `SOL_MAX_PROCS` `gpt-6.2-sol` slots; if concurrent Forge rounds contend, `FORGE_EXEC_SCHED=wait` queues cleanly for a free `sol` slot without GPT-to-GPT saturation swapping (set `FORGE_EXEC_SCHED=reject` for fail-fast exit `75`); switches to `astra` **only** on unrecovered upstream transport errors (`429`/`503`/`ETIMEDOUT`) or L0 `gate` failures.
@@ -43,7 +43,7 @@ The user names a method ("写个鼠标脚本把 20 个 Excel 拼起来"); what t
 If this finds a shorter path or a false premise, stop and tell the user in a few lines: what they asked, what you found (`file:line`), the alternative, the trade-off. Wait for their choice before writing tasks. If nothing turns up, say so in one line and go on.
 
 ## 1. Plan (spend effort here)
-Split the goal into small, independently verifiable tasks. **Write `spec.md` and all instructions/feedback sent to Pi in English** (keep user-facing replies in Chinese). Reserve a collision-free task ID atomically via `bash ~/forge/bin/sched next-id <slug>` (which uses an exclusive `flock` counter across `tasks/` and `logs/` and reaps stale empty reservations; `bin/run` also enforces numeric prefix uniqueness and rejects manual `<NNN>-*` collisions), then populate `~/forge/tasks/<NNN-slug>/` using `write_file`:
+Split the goal into small, independently verifiable tasks (keep each task `<=1,500` projected diff lines; split multi-layer full-stack work such as backend/worker protocol + frontend UI into 2 focused tasks so oversized diffs do not dilute L1/arbiter precision). **Write `spec.md` and all instructions/feedback sent to Pi in English** (keep user-facing replies in Chinese). Reserve a collision-free task ID atomically via `~/forge/bin/sched next-id <slug>` (which uses an exclusive `flock` counter across `tasks/` and `logs/` and reaps stale empty reservations; `bin/run` also enforces numeric prefix uniqueness and rejects manual `<NNN>-*` collisions), then populate `~/forge/tasks/<NNN-slug>/` using `write_file`:
 - `spec.md`:
   - Starts with `## 背景与前提` (the real goal, facts verified in step 0 with `file:line` **on the exact target `base_ref`** — never copy `develop` symbol names blindly onto `master` port specs — plus alternatives rejected and why).
   - Goal, explicit constraints, and acceptance criteria in plain, concrete terms.
@@ -65,14 +65,14 @@ Ask the user first if a task needs dependency installs, network services, system
 If work targets another repo instead of `forge` itself, wire `tasks/<id>/repo` (and `base_ref` if not `HEAD`) or put the code under `~/forge`, confirming with the user if unclear.
 
 ## 2. Dispatch (Check GPT Saturation First -> Forge or AGY Native Subagent)
-Before dispatching, run `bash ~/forge/bin/sched status --json` and verify `~/.pi/agent/gpt-fast-mode.json` has `"ultrafast"` for `"gpt-6.2-sol"`:
+Before dispatching, run `~/forge/bin/sched status --json` and verify `~/.pi/agent/gpt-fast-mode.json` has `"ultrafast"` for `"gpt-6.2-sol"`:
 - If `"saturated": false` (`occupied_exec_slots < sol_max_procs`), dispatch up to the available free slots via `forge/bin/run`.
 - If `"saturated": true` (`recommended_dispatch == "agy-subagent"`), **do NOT send excess tasks to `forge`/`pi`**; launch AGY native `invoke_subagent` (`TypeName: "self"`, `Workspace: "share"` or isolated worktree) to implement `spec.md` and run `check.sh` directly inside AGY!
 Because `pi` calls external model endpoints (`api.openai.com`), set **`BypassSandbox: true`** and **`WaitMsBeforeAsync: 500`** when invoking `forge/bin/run`:
 
 ```bash
-bash ~/forge/bin/sched next-id <slug>
-bash ~/forge/bin/sched status --json
+~/forge/bin/sched next-id <slug>
+~/forge/bin/sched status --json
 bash ~/forge/bin/run <id>
 # Or for bounded sequential/parallel queue within SOL_MAX_PROCS:
 bash ~/forge/bin/batch --jobs 2 <id1> <id2>

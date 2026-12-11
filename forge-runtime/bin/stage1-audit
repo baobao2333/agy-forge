@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Stage 1 non-code adversarial audit isolation wrapper.
+# Isolates GPT-6.2-Astra's prose/academic review style from AGY's main context
+# by forcing a compact fact-only JSON schema and stripping rhetoric before stdout.
+#
+# Usage:
+#   stage1-audit [--no-tools] [--cwd <dir>] [--file <draft.md>] [--model <m>] [--raw-log <path>]
+#   cat draft.md | stage1-audit --no-tools
+#   stage1-audit --self-test
+set -euo pipefail
+
+MODEL="${STAGE1_AUDIT_MODEL:-openai/gpt-6.2-astra}"
+THINKING="${STAGE1_AUDIT_THINKING:-high}"
+TIMEOUT="${STAGE1_AUDIT_TIMEOUT:-300}"
+RETRIES="${STAGE1_AUDIT_RETRIES:-1}"
+USE_TOOLS=1
+CWD_DIR=""
+INPUT_FILE=""
+RAW_LOG=""
+SELF_TEST=0
+MAX_FLAWS="${STAGE1_AUDIT_MAX_FLAWS:-5}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-tools) USE_TOOLS=0; shift ;;
+    --cwd) CWD_DIR="${2:?missing --cwd}"; shift 2 ;;
+    --file) INPUT_FILE="${2:?missing --file}"; shift 2 ;;
+    --model) MODEL="${2:?missing --model}"; shift 2 ;;
+    --thinking) THINKING="${2:?missing --thinking}"; shift 2 ;;
+    --timeout) TIMEOUT="${2:?missing --timeout}"; shift 2 ;;
+    --raw-log) RAW_LOG="${2:?missing --raw-log}"; shift 2 ;;
+    --max-flaws) MAX_FLAWS="${2:?missing --max-flaws}"; shift 2 ;;
+    --self-test) SELF_TEST=1; shift ;;
+    -h|--help)
+      sed -n '2,10p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+sanitize_json() {
+  python3 -c '
+import json, re, sys
+
+max_flaws = int(sys.argv[1])
+raw = sys.stdin.read().strip()
+
+# Strip markdown fences or leading chatter and extract the outermost JSON object
+cleaned = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+cleaned = re.sub(r"\s*```$", "", cleaned)
+start = cleaned.find("{")
+end = cleaned.rfind("}")
+obj = None
+if start != -1 and end > start:
+    try:
+        obj = json.loads(cleaned[start : end + 1])
+    except Exception:
+        obj = None
+
+if not isinstance(obj, dict):
+    out = {
+        "verdict": "error",
+        "material_flaws": [],
+        "decision_tradeoffs": [],
+        "note": "stage1-audit: reviewer output was not valid JSON; raw prose suppressed.",
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    sys.exit(0)
+
+def trim(val, limit):
+    if not isinstance(val, str):
+        return ""
+    s = re.sub(r"\s+", " ", val).strip()
+    s = re.sub(r"^(?:喵~?|Note:|Caveat:|Disclaimer:)\s*", "", s, flags=re.I)
+    return s[:limit]
+
+verdict = str(obj.get("verdict", "revise")).lower().strip()
+if verdict not in ("pass", "revise", "block"):
+    verdict = "revise"
+
+flaws = []
+for item in obj.get("material_flaws") or []:
+    if not isinstance(item, dict):
+        continue
+    sev = str(item.get("severity", "medium")).lower().strip()
+    if sev not in ("high", "medium"):
+        continue
+    cat = str(item.get("category", "logic")).lower().strip()
+    if cat not in ("math", "logic", "premise", "data_scope", "edge_case"):
+        cat = "logic"
+    bug = trim(item.get("bug", ""), 100)
+    if not bug:
+        continue
+    flaws.append({
+        "severity": sev,
+        "category": cat,
+        "claim": trim(item.get("claim", ""), 60),
+        "bug": bug,
+        "fix": trim(item.get("fix", ""), 80),
+    })
+
+flaws.sort(key=lambda x: 0 if x["severity"] == "high" else 1)
+flaws = flaws[:max_flaws]
+
+tradeoffs = []
+for t in (obj.get("decision_tradeoffs") or [])[:2]:
+    s = trim(t, 80)
+    if s:
+        tradeoffs.append(s)
+
+out = {
+    "verdict": verdict,
+    "material_flaws": flaws,
+    "decision_tradeoffs": tradeoffs,
+}
+print(json.dumps(out, ensure_ascii=False, indent=2))
+' "$MAX_FLAWS"
+}
+
+if [ "$SELF_TEST" = 1 ]; then
+  sample='喵~ Here is my review:
+```json
+{
+  "verdict": "revise",
+  "material_flaws": [
+    {"severity": "low", "category": "logic", "claim": "tone", "bug": "Add a disclaimer about nominal p-values", "fix": "Append caveats"},
+    {"severity": "high", "category": "math", "claim": "72h ARPU +41%", "bug": "Only 59 early users drove the mean; later days are -4%", "fix": "Hold rollout until 12-06/07 mature"}
+  ],
+  "decision_tradeoffs": ["Keep 10% traffic or scale to 50% for faster sample"]
+}
+```'
+  result="$(printf '%s' "$sample" | sanitize_json)"
+  python3 - "$result" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["verdict"] == "revise", d
+assert len(d["material_flaws"]) == 1, f"low severity should be dropped: {d}"
+assert d["material_flaws"][0]["severity"] == "high"
+assert "喵" not in sys.argv[1]
+assert len(d["decision_tradeoffs"]) == 1
+print("stage1-audit self-test PASSED")
+PY
+  exit 0
+fi
+
+if [ -n "$INPUT_FILE" ]; then
+  DRAFT="$(cat "$INPUT_FILE")"
+else
+  DRAFT="$(cat)"
+fi
+
+if [ -z "${DRAFT// }" ]; then
+  echo "stage1-audit: empty input" >&2
+  exit 2
+fi
+
+PROMPT="You are a silent backend logic & math auditor. Your output is NEVER shown to the end user and is parsed by a machine.
+Rules:
+1. Check ONLY material errors that could cause a wrong business decision: math/unit mistakes, wrong cohort/window alignment, unverified premises, or high-impact edge cases.
+2. Do NOT suggest adding academic disclaimers, statistical boilerplate, or style/tone edits. Drop low-severity nitpicks.
+3. Output ONLY a single valid JSON object (no markdown fences, no greetings, no prose outside JSON):
+{
+  \"verdict\": \"pass\" | \"revise\" | \"block\",
+  \"material_flaws\": [
+    {
+      \"severity\": \"high\" | \"medium\",
+      \"category\": \"math\" | \"logic\" | \"premise\" | \"data_scope\" | \"edge_case\",
+      \"claim\": \"<=40 chars identifying the specific claim/number\",
+      \"bug\": \"<=80 chars plain factual defect or real risk\",
+      \"fix\": \"<=60 chars concrete correction or decision adjustment\"
+    }
+  ],
+  \"decision_tradeoffs\": [\"<=60 chars genuine unresolved business trade-off (max 2)\"]
+}
+
+=== MATERIAL TO AUDIT ===
+$DRAFT"
+
+PI_ARGS=(-p --no-session --model "$MODEL" --thinking "$THINKING")
+if [ "$USE_TOOLS" = 1 ]; then
+  PI_ARGS+=(--tools read,grep,find,ls)
+else
+  PI_ARGS+=(--no-tools)
+fi
+
+PROMPT_TMP="$(mktemp "${TMPDIR:-/tmp}/stage1-audit-prompt.XXXXXX")"
+OUT_TMP="$(mktemp "${TMPDIR:-/tmp}/stage1-audit-out.XXXXXX")"
+trap 'rm -f "$PROMPT_TMP" "$OUT_TMP"' EXIT
+printf '%s' "$PROMPT" > "$PROMPT_TMP"
+
+RAW_OUT=""
+CLEAN_JSON=""
+max_attempts=$((1 + RETRIES))
+attempt=1
+while [ "$attempt" -le "$max_attempts" ]; do
+  : > "$OUT_TMP"
+  rc=0
+  if [ -n "$CWD_DIR" ]; then
+    (cd "$CWD_DIR" && perl -e 'alarm shift; exec @ARGV' "$TIMEOUT" pi "${PI_ARGS[@]}" < "$PROMPT_TMP" > "$OUT_TMP") || rc=$?
+  else
+    perl -e 'alarm shift; exec @ARGV' "$TIMEOUT" pi "${PI_ARGS[@]}" < "$PROMPT_TMP" > "$OUT_TMP" || rc=$?
+  fi
+  RAW_OUT="$(cat "$OUT_TMP")"
+  if [ "$rc" -eq 0 ] && [ -n "${RAW_OUT// }" ]; then
+    CLEAN_JSON="$(printf '%s' "$RAW_OUT" | sanitize_json)"
+    if ! printf '%s' "$CLEAN_JSON" | grep -Fq '"verdict": "error"'; then
+      break
+    fi
+  fi
+  echo "stage1-audit: attempt ${attempt}/${max_attempts} failed or timed out (rc=${rc}, timeout=${TIMEOUT}s)" >&2
+  attempt=$((attempt + 1))
+done
+
+if [ -n "$RAW_LOG" ]; then
+  mkdir -p "$(dirname "$RAW_LOG")"
+  printf '%s\n' "$RAW_OUT" > "$RAW_LOG"
+fi
+
+if [ -n "$CLEAN_JSON" ]; then
+  printf '%s\n' "$CLEAN_JSON"
+else
+  printf '%s' "$RAW_OUT" | sanitize_json
+fi

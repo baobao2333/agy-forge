@@ -28,15 +28,13 @@
   12. **Backend Plumbing Isolation & UI Container Invariant Preservation**: Keep backend-only operational plumbing (async batching, retry queues, internal projections) strictly transparent to user-facing views unless explicitly part of the product model. When substituting or refactoring a UI container (e.g., native view <-> embedded web/modal container), preserve cross-layer system invariants beyond static visuals — especially window Z-order hierarchy (never occluding system/compliance overlays or active animations) and parent-view state refresh callbacks on return.
 
 ## Cross-Model Adversarial Review (Two-Stage Gate: Pre-Code Design & Pre-MR Diff)
-- **Stage 1 — Pre-Code Design & Proposals**:
+- **Stage 1 — Pre-Code Design & Proposals (Non-Code Prose Isolation Layer)**:
   - Scope: Top-level design, numeric/economy schemes, ranking/metric formulas, architecture choices, complex root-cause conclusions, and pre-code specs. Execute **proactively without waiting for user prompting**; skip only for simple lookups, mechanical edits, and deterministic small fixes.
+  - **Prose Isolation Layer (`~/forge/bin/stage1-audit`)**: Route non-code design reviews through `~/forge/bin/stage1-audit [--no-tools | --cwd <dir>] [--file <draft.md>]`, which enforces a compact fact-only JSON schema (`verdict`, `material_flaws` with `high`/`medium` severity only, `decision_tradeoffs`) with per-attempt timeout and retry protection, preventing reviewer rhetoric from polluting user-facing prose.
   - Protocol:
     1. Top-level agent (Gemini, high/xhigh thinking) explores divergently and forms a concrete proposal draft.
-    2. Before finalizing, run a stateless cross-model review via `pi` at `high` thinking:
-       `pi -p --no-session --tools read,grep,find,ls --model openai/gpt-6.2-astra --thinking high`
-       (use `--no-tools` only for pure math/strategy drafts with no repository files to inspect).
-    3. **De-biased input**: Pass only the objective problem statement, hard constraints, empirical data/numbers, and the proposal draft — strip conversational history and user tone/preferences so the reviewer evaluates independently.
-    4. Attack mathematical/logical consistency, unverified premises, edge cases, and unintended side effects; synthesize valid findings directly into the revised proposal.
+    2. Pass de-biased objective input (problem statement, hard constraints, empirical data/numbers, draft — stripped of conversational history and tone) into `stage1-audit`.
+    3. Absorb ONLY verified mathematical, logical, premise, or data-scope corrections; write the final user-facing document from scratch in clear, natural prose.
 - **Stage 2 — Pre-Push / Pre-MR Code Diff Gate (SHA-Deduplicated)**:
   - When a single-repo `forge` task branch `(repo, base_sha, head_sha)` already passed `L0 gate` + (`L1 pass` or same-HEAD `pragmatic-arbiter`) with **no** post-forge rebase/merge/manual commits and **no** unverified cross-repo peer contract, do **NOT** re-run standalone `mr-review` on that identical commit range.
   - Run `bash ~/forge/bin/mr-review <repo> <base_ref> <head_ref> [--spec <spec.md>] [--arbiter <arbiter.json>]` **once at the integration / pre-MR boundary** whenever merging multiple tasks, making direct behavioral edits outside `forge`, verifying a `--peer <peer_repo>:<target_ref>` contract, or targeting `main`/`master`.

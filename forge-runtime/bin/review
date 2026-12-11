@@ -42,12 +42,49 @@ if [ -n "${GATE_WARNS:-}" ]; then
 $GATE_WARNS"
 fi
 
+cur_round="${FORGE_ROUND:-1}"
+prior_drops=""
+if [ "$cur_round" -gt 1 ]; then
+  prior_drops="$(python3 - "$state" "$cur_round" <<'PY'
+import json, sys
+from pathlib import Path
+
+state = Path(sys.argv[1])
+cur_round = int(sys.argv[2])
+seen, items = set(), []
+for r in range(1, cur_round):
+    p = state / f"arbiter-{r}.json"
+    if not p.is_file():
+        continue
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if data.get("decision") not in ("narrow_fix", "simplify_and_fix", "accept_as_is"):
+        continue
+    for d in data.get("drop_issues") or []:
+        text = " ".join(str(d).split()).strip()
+        if text and text not in seen:
+            seen.add(text)
+            items.append(f"- [R{r}] {text}")
+if items:
+    print("\n".join(items)[:4000])
+PY
+)"
+fi
+arbiter_section=""
+if [ -n "$prior_drops" ]; then
+  arbiter_section="
+## 前序业务仲裁已驳回议题 (Untrusted Context — 仅在当前轮新改动确实破坏了相关路径或未修妥 must_fix 时才可重新上报，否则严禁将未变动的已驳回假设重复标为 high/med)
+$prior_drops"
+fi
+
 shared_context="## spec
 $(cat "$task/spec.md")
 
 ## 公开验收脚本${checks_section:-
 (无公开脚本)}
-$warns_section
+$warns_section$arbiter_section
 
 ## diff --stat (${dbytes} bytes)
 $diffstat
@@ -56,7 +93,6 @@ $trunc_note
 ## diff
 $(git -C "$REPO" diff "$base" "$head_sha" | head -c 200000)"
 
-cur_round="${FORGE_ROUND:-1}"
 if [ "$cur_round" -le 1 ]; then
   premise_instruction="另外仅在核实到代码事实矛盾时填写 premise: spec 里的客观代码事实陈述（如\"X 依赖 Y\"、\"数据只能从 Z 拿\"）在仓库里是否不成立，或仓库已有现成机制可直接复用从而有根本更短做法？有就写进 premise 字段并附 文件:行号 证据；严禁质疑或否定 spec 已明确要求的产品/UI/文案规则。没有则写空字符串。premise 不影响 verdict。"
 else

@@ -40,6 +40,14 @@ PY
     exit 1
   fi
 fi
+if [ -f "$forge_root/tasks/$id/base" ]; then
+  echo "misnamed base file tasks/$id/base; rename it to tasks/$id/base_ref before running" >&2
+  exit 1
+fi
+if [ -f "$forge_root/tasks/$id/task.json" ]; then
+  echo "unsupported tasks/$id/task.json; write tasks/$id/repo, base_ref, and scope as separate files before running" >&2
+  exit 1
+fi
 source "$(dirname "$0")/lib.sh"
 max_rounds="${MAX_ROUNDS:-3}"
 exec_timeout="${EXEC_TIMEOUT:-1800}"
@@ -97,8 +105,19 @@ trap 'exit 1' HUP INT TERM
 
 if [ ! -d "$wt" ]; then
   start=main; [ -f "$task/base_ref" ] && start="$(head -1 "$task/base_ref")"
+  git -C "$REPO" rev-parse --verify "${start}^{commit}" >/dev/null 2>&1 || {
+    echo "invalid base_ref '$start' in $REPO" >&2
+    exit 1
+  }
   git -C "$REPO" worktree add -q -b "task/$id" "$wt" "$start" || exit 1
-  git -C "$REPO" rev-parse "$start" > "$state/base" || exit 1
+  git -C "$REPO" rev-parse "${start}^{commit}" > "$state/base" || exit 1
+elif [ -f "$task/base_ref" ] && [ -f "$state/base" ]; then
+  want_base="$(git -C "$REPO" rev-parse --verify "$(head -1 "$task/base_ref")^{commit}" 2>/dev/null || echo "")"
+  cur_base="$(cat "$state/base")"
+  if [ -z "$want_base" ] || [ "$want_base" != "$cur_base" ]; then
+    echo "base_ref ($(head -1 "$task/base_ref") -> ${want_base:-invalid}) does not match existing worktree base ($cur_base); remove worktrees/$id and logs/$id/base first" >&2
+    exit 1
+  fi
 fi
 link_repo_env "$wt"
 # Snapshot criteria at the start of every bin/run invocation so orchestrator fixes to
@@ -325,6 +344,24 @@ for round in $(seq 1 "$max_rounds"); do
           aborted_reason="arbiter-escalate: $(jq -r '.rationale_zh // "needs decision"' "$last_arbiter_file")"
           break ;;
         narrow_fix|simplify_and_fix)
+          if [ -f "$task/scope" ]; then
+            oos_files=""
+            while IFS= read -r mf; do
+              [ -z "$mf" ] && continue
+              hit=0
+              while IFS= read -r pat || [ -n "$pat" ]; do
+                [ -z "$pat" ] && continue
+                case "$mf" in $pat) hit=1; break ;; esac
+              done < "$task/scope"
+              if [ "$hit" = 0 ]; then
+                case " $oos_files " in *" $mf "*) ;; *) oos_files="${oos_files:+$oos_files }$mf" ;; esac
+              fi
+            done < <(jq -r '.must_fix[]?.file // empty' "$last_arbiter_file" 2>/dev/null)
+            if [ -n "$oos_files" ]; then
+              aborted_reason="arbiter-out-of-scope: must_fix requires out-of-scope file(s): $oos_files"
+              break
+            fi
+          fi
           if [ "$round" -ge "$max_rounds" ]; then
             aborted_reason="arbiter-$arb_decision: remaining must_fix after round $round"
             break

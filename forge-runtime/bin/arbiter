@@ -122,6 +122,9 @@ with (bundle / "context.md").open("w", encoding="utf-8") as fp:
     blocking = [i for i in current["issues"] if i["severity"] in ("high", "med")]
     section("Current high/med issues (adjudicate every ID)", json.dumps(blocking, ensure_ascii=False, indent=2))
     section("Current review premise", current.get("premise") or "", limit=1500)
+    scope_text = read_input("scope", task_fd, optional=True)
+    if scope_text and scope_text.strip():
+        section("Allowed task scope", scope_text.strip(), limit=1000)
     section("spec.md", read_input("spec.md", task_fd), limit=5500)
     for name in ("smoke.sh", "check.sh"):
         text = read_input(name, task_fd, optional=True)
@@ -199,6 +202,48 @@ with (bundle / "context.md").open("w", encoding="utf-8") as fp:
     if win_chunks:
         section("Issue target source windows (±45 lines in snapshot)", "\n\n".join(win_chunks))
 
+    fp.flush()
+    if fp.tell() < 34000 and blocking:
+        sym_candidates: list[str] = []
+        sym_re = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{3,60})`|\b([A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+)\b")
+        stop_syms = {"accept_as_is", "narrow_fix", "simplify_and_fix", "head_sha", "must_fix", "drop_issues"}
+        for item in blocking:
+            for g1, g2 in sym_re.findall(str(item.get("msg") or "")):
+                sym = g1 or g2
+                if len(sym) >= 4 and sym not in stop_syms and sym not in sym_candidates:
+                    sym_candidates.append(sym)
+                if len(sym_candidates) >= 8:
+                    break
+            if len(sym_candidates) >= 8:
+                break
+        sym_lines: list[str] = []
+        sym_bytes = 0
+        for sym in sym_candidates:
+            proc = subprocess.run(
+                ["git", "-C", repo, "grep", "-n", "-I", "-w", sym, head],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            hits = []
+            for raw_hit in proc.stdout.splitlines()[:6]:
+                # Strip `<head>:` prefix from `git grep <sym> <head>`.
+                prefix = f"{head}:"
+                clean_hit = raw_hit[len(prefix):] if raw_hit.startswith(prefix) else raw_hit
+                if len(clean_hit) > 160:
+                    clean_hit = clean_hit[:160] + " ..."
+                hits.append("  " + clean_hit)
+            if hits:
+                entry = f"{sym}:\n" + "\n".join(hits)
+                eb = len(entry.encode("utf-8", errors="replace"))
+                if sym_bytes + eb > 2200:
+                    break
+                sym_lines.append(entry)
+                sym_bytes += eb
+        if sym_lines:
+            section("Referenced symbol line index in snapshot", "\n".join(sym_lines))
+
     files = git_diff("--name-only").decode("utf-8", errors="replace")
     section("git diff --stat", git_diff("--stat").decode("utf-8", errors="replace"), limit=2500)
     section("git diff --name-only", files, limit=2000)
@@ -253,7 +298,7 @@ elif ! prepare_context; then
 else
   outer_timeout=$((ARBITER_TIMEOUT + 15))
   [ "$ARBITER_TIMEOUT" -le 5 ] && outer_timeout=$((ARBITER_TIMEOUT + 1))
-  short_prompt="Read $bundle_dir/context.md once (<=44KB single read_file with blocking issues, ±45-line windows, and issue diffs). Settle issues from context.md whenever sufficient; if truncated files or external callers in $ro_wt need checks before rebutting, use read_file with generous 300-600 line windows rather than tiny 100-line sequential paging. Do not modify files. Adjudicate every current high/med ID: in round 1 require file:line disproof to rebut state/transaction/reachable-caller bugs, assert rebut for hypothetical multi-fault edge cases, keep real defects, or escalate spec premise conflicts. Include praise_zh recognizing strong work by executor and L1 reviewers. Return only one raw JSON object, no fences:
+  short_prompt="Read $bundle_dir/context.md once (<=44KB single read_file with blocking issues, ±45-line windows, symbol index, and diffs). Settle issues from context.md whenever sufficient; if truncated files or callers in $ro_wt need checks before rebutting, locate lines with grep_search first and then read_file with generous 300-600 line windows (never page sequentially through huge files; cap tool calls at <=6 turns). Do not modify files. Adjudicate every current high/med ID: in round 1 require file:line disproof to rebut state/transaction/reachable-caller bugs, verify dual online/offline state paths before keeping retry/idempotency guards so fixes never deadlock fallback escalation, assert rebut for hypothetical multi-fault edge cases, keep real defects, or escalate spec premise conflicts or real fixes outside Allowed task scope. Include praise_zh recognizing strong work by executor and L1 reviewers. Return only one raw JSON object, no fences:
 {\"decision\":\"accept_as_is|narrow_fix|simplify_and_fix|escalate\",\"rationale_zh\":\"...\",\"praise_zh\":\"...\",\"issue_rulings\":[{\"id\":\"I1\",\"action\":\"keep|rebut\",\"reason_zh\":\"...\",\"evidence\":\"...\"}],\"must_fix\":[{\"id\":\"I1\",\"severity\":\"high|med\",\"file\":\"...\",\"line\":0,\"msg\":\"...\"}],\"drop_issues\":[\"...\"],\"simplify_directives\":[\"...\"]}"
   run_agy_once() {
     ( cd "$ro_wt" && perl -e 'alarm shift; exec @ARGV' "$outer_timeout" "$AGY_BIN" \

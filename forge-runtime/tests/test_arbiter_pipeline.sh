@@ -112,6 +112,7 @@ if prompt.startswith("你是 forge 流程中的 L2"):
 
 role = "style" if prompt.startswith("你是代码审查者 B") else "logic"
 assert prompt.startswith("你是代码审查者 ")
+(record / f"{role}-{round}.prompt").write_text(prompt)
 with (record / f"{role}-{round}.attempts").open("a") as fp:
     print("call", file=fp)
 if mode == "serial-finding":
@@ -152,6 +153,8 @@ elif mode == "grounding-pass":
 elif mode == "empty-fail":
     emit(verdict="fail", issues=[], premise="")
     sys.exit(0)
+elif mode == "oos-scope" and round == 1:
+    issues = [issue("high", "caller in `z_target_symbol` missing guard", "outside_caller.txt")]
 elif mode in ("simplify", "accept", "reraise", "narrow", "disabled") and round == 1:
     issues = [issue("low", "low noise"), issue("med", "first review blocker")]
     premise = "reuse repository mechanism"
@@ -251,6 +254,11 @@ directives = []
 if mode == "simplify":
     assert ids == ["I1", "I2", "I3", "I4"]
     decision, keep, directives = "simplify_and_fix", ids[:2], ["remove duplicate state machine"]
+elif mode == "oos-scope":
+    assert "## Allowed task scope\nresult.txt" in context
+    assert "## Referenced symbol line index in snapshot" in context
+    assert "outside_caller.txt:1:z_target_symbol" in context
+    decision, keep = "narrow_fix", ids[:1]
 elif mode in ("reraise", "narrow") and round == "2":
     decision, keep = "narrow_fix", ids[:1]
 elif mode in ("inconsistent", "bad-fix"):
@@ -377,10 +385,14 @@ fi
 "$root/bin/status" accept > "$r/status.out"
 contains '| AUDIT  required (rounds=2 arbiter=accept_as_is)' "$r/status.out"
 
-# 3. Carbon decides on new, per-round IDs when L1 re-raises a dismissed issue.
+# 3. Carbon decides on new, per-round IDs when L1 re-raises a dismissed issue, and R3 L1 receives R2 drop_issues context.
 make_task reraise reraise
 run_expect 0 reraise
 s="$root/logs/reraise"
+excludes '前序业务仲裁已驳回议题' "$root/records/reraise/logic-1.prompt"
+contains '前序业务仲裁已驳回议题' "$root/records/reraise/logic-3.prompt"
+contains 'no real caller evidence' "$root/records/reraise/logic-3.prompt"
+contains '前序业务仲裁已驳回议题' "$root/records/reraise/style-3.prompt"
 json '.decision == "narrow_fix" and .must_fix[0].id == "I1" and (.drop_issues[0] | startswith("I2"))' "$s/arbiter-2.json"
 json '.decision == "accept_as_is" and .issue_rulings[0].id == "I1"' "$s/arbiter-3.json"
 contains 'rounds=3' "$s/summary.txt"
@@ -668,4 +680,76 @@ printf '# PUBLIC_CHECK_UPDATED\n.venv/bin/python && test -f result.txt\n' > "$ro
 run_expect 0 venv-rerun
 contains 'ok   criteria unchanged' "$root/logs/venv-rerun/round-1.txt"
 
-echo 'arbiter pipeline: all 9 offline scenarios passed'
+# Misnamed tasks/<id>/base or unsupported tasks/<id>/task.json is caught before creating worktree/state, and post-worktree base_ref drift fails fast.
+make_task bad-base-name pass
+printf 'HEAD\n' > "$root/tasks/bad-base-name/base"
+bad_base_rc=0
+"$root/bin/run" bad-base-name > "$sandbox/bad-base.out" 2> "$sandbox/bad-base.err" || bad_base_rc=$?
+[ "$bad_base_rc" = 1 ] || fail "expected misnamed task/base to fail with rc=1, got $bad_base_rc"
+contains 'misnamed base file tasks/bad-base-name/base; rename it to tasks/bad-base-name/base_ref' "$sandbox/bad-base.err"
+absent "$root/worktrees/bad-base-name"
+absent "$root/logs/bad-base-name"
+rm -f "$root/tasks/bad-base-name/base"
+
+make_task bad-task-json pass
+printf '{"repo":"/tmp/other"}\n' > "$root/tasks/bad-task-json/task.json"
+bad_json_rc=0
+"$root/bin/run" bad-task-json > "$sandbox/bad-json.out" 2> "$sandbox/bad-json.err" || bad_json_rc=$?
+[ "$bad_json_rc" = 1 ] || fail "expected unsupported task.json to fail with rc=1, got $bad_json_rc"
+contains 'unsupported tasks/bad-task-json/task.json; write tasks/bad-task-json/repo, base_ref, and scope as separate files' "$sandbox/bad-json.err"
+absent "$root/worktrees/bad-task-json"
+absent "$root/logs/bad-task-json"
+
+printf 'HEAD~1\n' > "$root/tasks/venv-rerun/base_ref"
+drift_rc=0
+"$root/bin/run" venv-rerun > "$sandbox/drift.out" 2> "$sandbox/drift.err" || drift_rc=$?
+[ "$drift_rc" = 1 ] || fail "expected post-worktree base_ref drift to fail with rc=1, got $drift_rc"
+contains 'does not match existing worktree base' "$sandbox/drift.err"
+
+# Out-of-scope arbiter must_fix escalates immediately after round 1 instead of burning round 2 into a scope BLOCKED wall.
+printf 'z_target_symbol = 1\n' > "$root/outside_caller.txt"
+git -C "$root" add outside_caller.txt && git -C "$root" commit -qm "add outside caller"
+make_task oos-task oos-scope
+printf 'result.txt\n' > "$root/tasks/oos-task/scope"
+ARBITER_MIN_ROUND=1 MAX_ROUNDS=3 run_expect 1 oos-task
+absent "$root/records/oos-task/exec-2.prompt"
+contains 'ESCALATE  failed after 1 round(s) (arbiter-out-of-scope: must_fix requires out-of-scope file(s): outside_caller.txt)' "$root/logs/oos-task/summary.txt"
+
+# Standalone mr-review and stage1-audit enforce per-attempt hard timeouts and auto-retry once on hung TCP streams.
+timeout_mock_dir="$sandbox/timeout-mocks"
+mkdir -p "$timeout_mock_dir"
+cat > "$timeout_mock_dir/pi" <<'PY'
+#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+
+state_file = Path(os.environ["TIMEOUT_TEST_STATE"])
+count = int(state_file.read_text()) + 1 if state_file.exists() else 1
+state_file.write_text(str(count))
+_ = sys.stdin.read()
+if count == 1:
+    time.sleep(10)
+if os.environ.get("TIMEOUT_TEST_KIND") == "stage1":
+    print('{"verdict":"pass","material_flaws":[],"decision_tradeoffs":[]}')
+else:
+    print("Clean diff verified after retry: no High/Medium issues remain.")
+PY
+chmod +x "$timeout_mock_dir/pi"
+
+printf '0' > "$sandbox/stage1.count"
+PATH="$timeout_mock_dir:$PATH" TIMEOUT_TEST_STATE="$sandbox/stage1.count" TIMEOUT_TEST_KIND=stage1 \
+  STAGE1_AUDIT_TIMEOUT=1 STAGE1_AUDIT_RETRIES=1 \
+  "$root/bin/stage1-audit" --no-tools <<< "Proposal draft" > "$sandbox/stage1-retry.json" 2> "$sandbox/stage1-retry.err"
+json '.verdict == "pass"' "$sandbox/stage1-retry.json"
+contains 'attempt 1/2 failed or timed out' "$sandbox/stage1-retry.err"
+[ "$(cat "$sandbox/stage1.count")" = "2" ] || fail "expected stage1-audit to retry once after timeout"
+
+printf '0' > "$sandbox/mr.count"
+PATH="$timeout_mock_dir:$PATH" TIMEOUT_TEST_STATE="$sandbox/mr.count" TIMEOUT_TEST_KIND=mr \
+  MR_REVIEW_TIMEOUT=1 MR_REVIEW_RETRIES=1 \
+  "$root/bin/mr-review" "$root" HEAD~1 HEAD > "$sandbox/mr-retry.out" 2> "$sandbox/mr-retry.err"
+contains 'no High/Medium issues remain' "$sandbox/mr-retry.out"
+contains 'attempt 1/2 failed or timed out' "$sandbox/mr-retry.err"
+[ "$(cat "$sandbox/mr.count")" = "2" ] || fail "expected mr-review to retry once after timeout"
+
+echo 'arbiter pipeline: all 11 offline scenarios passed'

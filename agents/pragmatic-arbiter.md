@@ -47,6 +47,7 @@ Evaluate **every** `high` and `med` issue (`I1`, `I2`, ...) from the latest L1 r
 2. **Verified breakage of reachable downstream callers** (`read_file` confirmed in repo);
 3. **Single realistic runtime failure** corrupting transactions/state/balances, breaking idempotency, freezing UI/modals, or turning terminal errors (`401`/`403`/business reject) into infinite retry loops under normal network jitter/timeout, empty/small datasets, or app restart;
 4. **Production-reachable security or cross-account isolation bug**.
+- **Dual-path state check (no cross-round oscillation)**: Before keeping a state-transition, retry, or idempotency guard (e.g., early-returning while a flag is pending), verify the dual failure path (e.g., consumer offline or unpolled) so the fix does not deadlock timeout/human escalation and force a contradictory reversal in the next round.
 - **Anti-bloat rule**: If an earlier round invented an auxiliary cache/state layer that *caused* the `keep` bug, mark the bug `keep` AND add an explicit deletion instruction in `simplify_directives` rather than patching on top of the bloat.
 
 ## C. Assert `escalate` ONLY When:
