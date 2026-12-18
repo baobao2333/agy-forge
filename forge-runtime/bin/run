@@ -4,6 +4,7 @@
 # Exit 0 = ready to merge (check AUDIT line), 1 = escalate to AGY, 2 = valid blocked.
 set -uo pipefail
 id="${1:?usage: run <id>}"
+run_start_ts="$(date +%s)"
 forge_root="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ "$id" =~ ^([0-9]+)-.+ ]] && [ ! -d "$forge_root/worktrees/$id" ] && [ ! -f "$forge_root/logs/$id/base" ]; then
   num_prefix="${BASH_REMATCH[1]}"
@@ -99,11 +100,142 @@ os.close(fd)
 PY
 
 active_sched_pid=""
+metrics_ready=0
+write_metrics() {
+  local outcome
+  case $result in
+    0) outcome=READY ;;
+    1) outcome=ESCALATE ;;
+    2) outcome=BLOCKED ;;
+  esac
+  python3 - "$state" "$id" "$outcome" "$last_round" "$current_exec_model" \
+    "$run_start_ts" "${churn:-$(diff_churn "$base" "task/$id")}" \
+    "${dbytes:-$(diff_bytes "$base" "task/$id")}" <<'PY'
+import json, os, re, sys, tempfile, time
+from pathlib import Path
+
+state, task, outcome, rounds, model, start, churn, diff_bytes = sys.argv[1:]
+state = Path(state)
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def items(value):
+    return value if isinstance(value, list) else []
+
+
+def decode(line):
+    try:
+        return obj(json.loads(line))
+    except json.JSONDecodeError:
+        return {}  # Pi stdout can include diagnostics or an interrupted final event.
+
+
+def read_json(path):
+    try:
+        return decode(path.read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        return {}
+
+
+def token_count(usage, field, default=0):
+    value = usage.get(field)
+    return value if type(value) is int and value >= 0 else default
+
+
+def pi_metrics(paths, *, is_exec=False):
+    fields = dict(uncached_input="input", cache_read="cacheRead", cache_write="cacheWrite", output_tokens="output")
+    totals = dict.fromkeys(("requests", "raw_tokens", *fields), 0)
+    tools = dict.fromkeys(("tool_calls", "edit_calls", "edit_errors", "big_tool_results_gt15k", "compacted_tool_results"), 0)
+    runs = 0
+    for path in paths:
+        attempts = 0
+        with path.open(encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                event = decode(line)
+                kind = event.get("type")
+                if kind == "forge_review_run":
+                    attempts += 1
+                elif kind == "message_end":
+                    msg = obj(event.get("message"))
+                    if msg.get("role") != "assistant":
+                        continue
+                    usage = obj(msg.get("usage"))
+                    counts = {key: token_count(usage, field) for key, field in fields.items()}
+                    totals["requests"] += 1
+                    totals["raw_tokens"] += token_count(usage, "totalTokens", sum(counts.values()))
+                    for key, count in counts.items():
+                        totals[key] += count
+                elif is_exec and kind == "tool_execution_end":
+                    tools["tool_calls"] += 1
+                    if event.get("toolName") in ("edit", "write"):
+                        tools["edit_calls"] += 1
+                        tools["edit_errors"] += event.get("isError") is True
+                    content = items(obj(event.get("result")).get("content"))
+                    text = [part["text"] for part in map(obj, content)
+                            if part.get("type") == "text" and isinstance(part.get("text"), str)]
+                    tools["big_tool_results_gt15k"] += sum(len(part.encode("utf-8", errors="replace")) for part in text) > 15000
+                    tools["compacted_tool_results"] += any(re.search(r"(?m)^\[forge-compact: ", part) for part in text)
+        runs += attempts or 1  # Legacy logs record one invocation per file.
+    input_tokens = totals["uncached_input"] + totals["cache_read"] + totals["cache_write"]
+    totals["cache_hit_pct"] = round(100 * totals["cache_read"] / input_tokens, 2) if input_tokens else 0
+    if is_exec:
+        return {**totals, **tools}
+    del totals["cache_write"]
+    return dict(runs=runs, **totals)
+
+
+review_logs = list(state.glob("review-*-r*.jsonl")) or list(state.glob("review-*.jsonl"))
+arbiter = dict(rounds=0, decisions={}, kept_by_reviewer=dict(logic=0, style=0), rebut_by_reviewer=dict(logic=0, style=0))
+for path in state.glob("arbiter-*.json"):
+    match = re.fullmatch(r"arbiter-(\d+)\.json", path.name)
+    if not match:
+        continue
+    verdict = read_json(path)
+    decision = verdict.get("decision")
+    if not isinstance(decision, str) or not decision:
+        continue
+    arbiter["rounds"] += 1
+    arbiter["decisions"][decision] = arbiter["decisions"].get(decision, 0) + 1
+    review = read_json(state / f"review-{match[1]}.json")
+    source_by_id = {}
+    for issue in map(obj, items(review.get("issues"))):
+        key, msg = issue.get("id"), issue.get("msg")
+        if isinstance(key, str) and isinstance(msg, str):
+            source = re.match(r"^\[(logic|style)\]", msg)
+            if source:
+                source_by_id[key] = source[1]
+    for ruling in map(obj, items(verdict.get("issue_rulings"))):
+        key, action = ruling.get("id"), ruling.get("action")
+        source = source_by_id.get(key) if isinstance(key, str) else None
+        if source and action in ("keep", "rebut"):
+            bucket = "kept_by_reviewer" if action == "keep" else "rebut_by_reviewer"
+            arbiter[bucket][source] += 1
+
+metrics = dict(task=task, outcome=outcome, rounds=int(rounds), exec_model=model,
+               wall_seconds=max(0, int(time.time()) - int(start)), churn=int(churn), diff_bytes=int(diff_bytes),
+               exec=pi_metrics(state.glob("exec-*.jsonl"), is_exec=True),
+               review=pi_metrics(review_logs), arbiter=arbiter)
+fd, name = tempfile.mkstemp(prefix=".metrics.", dir=state)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fp:
+        print(json.dumps(metrics, indent=2, ensure_ascii=False), file=fp)
+    os.replace(name, state / "metrics.json")
+finally:
+    Path(name).unlink(missing_ok=True)
+PY
+}
+
 cleanup_run() {
   if [ -n "${active_sched_pid:-}" ]; then
     kill -TERM "$active_sched_pid" 2>/dev/null || true
     wait "$active_sched_pid" 2>/dev/null || true
     active_sched_pid=""
+  fi
+  if [ "$metrics_ready" = 1 ]; then
+    write_metrics || echo "could not write metrics: $state/metrics.json" >&2
   fi
   if [ -d "$lock" ]; then
     mv "$lock" "$lock.retired.$$" 2>/dev/null && rm -rf "$lock.retired.$$"
@@ -111,7 +243,7 @@ cleanup_run() {
 }
 # Unpublish atomically after reaping any active scheduler child.
 trap cleanup_run EXIT
-trap 'exit 1' HUP INT TERM
+trap 'result=1; exit 1' HUP INT TERM
 
 if [ ! -d "$wt" ]; then
   start=main; [ -f "$task/base_ref" ] && start="$(head -1 "$task/base_ref")"
@@ -136,7 +268,9 @@ criteria_sha > "$state/criteria.sha" || exit 1
 base="$(cat "$state/base")" || exit 1
 rm -f "$task/status.json" "$task/report.md" \
   "$state"/round-*.txt "$state"/exec-*.jsonl "$state"/exec-*.sched.json "$state"/review-*.json "$state"/arbiter-*.json \
-  "$state"/arbiter-*.raw.json "$state"/arbiter-*.err "$state/audit.json" "$state/summary.txt" || exit 1
+  "$state"/arbiter-*.raw.json "$state"/arbiter-*.err "$state/audit.json" "$state/summary.txt" \
+  "$state"/review-*.jsonl "$state/metrics.json" || exit 1
+rm -rf "$state/tool-outputs" || exit 1
 
 scope_note=""
 [ -f "$task/scope" ] && scope_note="
@@ -191,6 +325,7 @@ transport_switched=0
 last_round=0
 last_arbiter_file=""
 arbiter_accepted=0
+metrics_ready=1
 
 review_verdict() {
   FORGE_ROUND="$round" FORGE_GATE_HEAD="$cur_head" GATE_WARNS="$gate_warns" "$FORGE/bin/review" "$id" > "$review_file" \
@@ -199,6 +334,28 @@ review_verdict() {
 }
 
 task_head() { git -C "$REPO" rev-parse --verify "task/$id"; }
+
+public_failure() {
+  local label="$1" log="$2"
+  printf '%s 输出 (完整日志: %s):\n' "$label" "$log"
+  awk '
+    BEGIN { print "--- head (first 12 lines) ---" }
+    NR <= 12 { print; next }
+    { tail[NR % 20] = $0 }
+    END {
+      if (NR <= 12) exit
+      if (NR > 32) printf "... (%d lines omitted) ...\n", NR - 32
+      print "--- tail (up to last 20 lines) ---"
+      for (i = (NR > 32 ? NR - 19 : 13); i <= NR; i++) print tail[i % 20]
+    }' "$log"
+}
+
+hidden_failure() {
+  # The last few output lines can contain bash diagnostics with the script path.
+  tail -10 "$state/accept.out" | FORGE_HIDDEN_DIR="$accept_dir" FORGE_HIDDEN_LOG="$state/accept.out" perl -pe '
+    s{\Q$ENV{FORGE_HIDDEN_LOG}\E|\S*\baccept\.out\b}{[hidden log]}g;
+    s{\Q$ENV{FORGE_HIDDEN_DIR}\E(?:/[^\s:;]*)?|\S*\baccept/[^\s:;]*}{[hidden check]}g;'
+}
 
 # Pin every validation stage to one commit. If an external writer moves the
 # branch, repeat validation on its new HEAD without asking Pi to edit again.
@@ -273,6 +430,12 @@ for round in $(seq 1 "$max_rounds"); do
   pre_exec_head="$(task_head 2>/dev/null || echo "")"
   (
     export FORGE_SCHED_DIR SOL_MAX_PROCS FORGE_EXEC_SCHED PI_EXEC_MODEL PI_EXEC_THINKING FORGE_EXEC_SYSTEM_PROMPT
+    export FORGE_TASK_DIR="$task" FORGE_STATE_DIR="$state" FORGE_ALLOW_STATUS_PATH="$task/status.json"
+    if [ -f "$task/scope" ]; then
+      export FORGE_SCOPE_FILE="$task/scope"
+    else
+      unset FORGE_SCOPE_FILE
+    fi
     cd "$wt" && exec "$FORGE/bin/sched" run \
       --task "$id" --round "$round" --timeout "$exec_timeout" \
       --log "$state/exec-$round.jsonl" --meta "$sched_meta" \
@@ -405,15 +568,13 @@ for round in $(seq 1 "$max_rounds"); do
 
   # Build clean next-round prompt from gate failures and review issues only
   fail_details=""
-  grep -q '^FAIL smoke\.sh ' "$state/round-$round.txt" && fail_details="${fail_details}
-smoke.sh 输出末尾:
-$(tail -20 "$state/smoke.out" 2>/dev/null)"
-  grep -q '^FAIL check\.sh ' "$state/round-$round.txt" && fail_details="${fail_details}
-check.sh 输出末尾:
-$(tail -20 "$state/check.out" 2>/dev/null)"
-  grep -q '^FAIL accept ' "$state/round-$round.txt" && fail_details="${fail_details}
+  grep -q '^FAIL smoke\.sh ' "$round_log" && fail_details="${fail_details}
+$(public_failure smoke.sh "$state/smoke.out")"
+  grep -q '^FAIL check\.sh ' "$round_log" && fail_details="${fail_details}
+$(public_failure check.sh "$state/check.out")"
+  grep -q '^FAIL accept ' "$round_log" && fail_details="${fail_details}
 隐藏验收失败摘要:
-$(tail -10 "$state/accept.out" 2>/dev/null)"
+$(hidden_failure)"
 
   review_feedback=""
   if [ "$use_arbiter_feedback" = 1 ]; then
@@ -438,7 +599,7 @@ $(jq -r '
   feedback="Solid work on round $round — thank you for the clean progress! Now converge strictly on the remaining items below, verify, commit cleanly, and update status.json.
 Independent judgment rule: verify each cited file:line against actual code and spec.md. Fix every confirmed defect cleanly (prefer reusing existing repo mechanisms or removing redundant branches); follow arbiter must_fix, simplify_directives, and drop_issues strictly without adding defensive code for dropped items.
 门禁结果:
-$(grep -E '^(FAIL|WARN)' "$state/round-$round.txt")
+$(sed -nE '/^(FAIL|WARN) / { s/^(FAIL (smoke\.sh|check\.sh|accept) exit [0-9]+):.*/\1/; p; }' "$round_log")
 $fail_details
 当前改动规模:
 $(git -C "$REPO" diff --stat "$base" "task/$id" 2>/dev/null)
@@ -521,5 +682,6 @@ done
     2) echo "BLOCKED  needs decision" ;;
   esac
 } > "$state/summary.txt"
+
 cat "$state/summary.txt"
 exit $result

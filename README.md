@@ -66,6 +66,11 @@ flowchart TD
 - **Stage 2（合并前 SHA 去重审计，`bin/mr-review`）**：由 `openai/gpt-6.3-astra` 执行（默认 `high`，高风险合入可用 `--thinking xhigh`，内置超时自动重试）。已通过单仓 `forge`（`L0 gate` + `L1/arbiter`）且无后续手工/变基提交的同一 `(repo, base_sha, head_sha)` **不再重复跑 `mr-review`**；仅在多任务合并、跨仓 `--peer` 契约核验或直改分支时执行一次，并透传 `--spec` 与 `--arbiter` 防止重翻已裁决项。
 - **参数化契约矩阵优先于多轮 LLM 猜想**：对多地区 × 多实验组等组合逻辑，优先编写秒级参数化矩阵单测放入 `check.sh`，替代慢速人工回归与多轮审查。
 
+### 4. Forge 专用 Pi 扩展层与单任务效率账本（`ext/forge-harness.ts` + `logs/<id>/metrics.json`）
+- **前缀缓存友好的工具输出瘦身（`tool_result` 钩子）**：在工具结果进入对话历史 `H_j` **之前**按 UTF-8 行边界收口（100% 保留前缀缓存命中率）：`bash` 默认上限 12KB（保留前 2KB + 后 10KB，12–50KB 全量落盘至 `logs/<id>/tool-outputs/` 并给 `rg`/`read` 恢复命令；超 50KB 时保留 Pi 原生 `fullOutputPath` 全量指针不覆盖）；`read`（16KB）直接给出精确 `offset`/`limit` 续读指引不冗余落盘；`grep`（12KB）提示收窄检索范围。
+- **轮内实时护栏（`tool_call` + `turn_end` 钩子）**：执行期 `edit`/`write` 落盘前实时校验 `tasks/<id>/scope` 与工作树边界（精确豁免规范路径 `tasks/<id>/status.json`，锁死规格/验收文件与越界源码，事后仍由 `bin/gate` 作最终权威）；同时监测连续同类报错（3 次纠偏提醒、5 次早停且仍允许写最终阻塞状态）与长轮次无编辑空转，防止单轮长时间空耗并发槽位。
+- **单任务效率账本与分轮审查留存**：`bin/review` 按轮次保存 `review-logic-r*.jsonl` / `review-style-r*.jsonl` 不再覆盖前轮；`bin/run` 失败回注升级为“首 12 行 + 尾 20 行 + 完整日志路径”（隐藏验收严格脱敏），并在任务结束时原子输出 `logs/<id>/metrics.json`（总请求数、未缓存/缓存命中率、原始 Token、大输出与压缩次数、各审查者仲裁保留率与耗时），接入每晚复盘汇总脚本。
+
 ---
 
 ## 目录结构
@@ -73,13 +78,14 @@ flowchart TD
 - [`agy-config/GEMINI.example.md`](agy-config/GEMINI.example.md)：AGY 顶层全局协作规范模板（含两阶段对抗门禁、情绪价值规范、Forge 调度规则与工具链自检原则）。
 - [`agents/pragmatic-arbiter.md`](agents/pragmatic-arbiter.md)：`pragmatic-arbiter`（Gemini 4 Carbon Medium）务实业务仲裁 Agent 定义。
 - [`skills/forge/SKILL.md`](skills/forge/SKILL.md)：`forge` 技能定义（Frame -> Plan -> Scheduled Dispatch -> Accept）。
-- [`forge-runtime/`](forge-runtime/README.md)：完整可运行的 `forge` 核心引擎与离线全链路测试套件（`bin/sched`、`bin/run`、`bin/gate`、`bin/review`、`bin/arbiter`、`bin/mr-review`、`bin/stage1-audit`、`bin/audit`、`bin/batch`、`tests/test_arbiter_pipeline.sh`）。
-- [`scripts/agy-daily-retro-remind.py`](scripts/agy-daily-retro-remind.py)：每晚 19:30 自动汇总当日活跃会话与 Forge 轮次/耗时指标的只读复盘提醒脚本。
+- [`forge-runtime/`](forge-runtime/README.md)：完整可运行的 `forge` 核心引擎、零外部依赖 Pi 扩展与离线全链路测试套件（`bin/sched`、`bin/run`、`bin/gate`、`bin/review`、`bin/arbiter`、`bin/mr-review`、`bin/stage1-audit`、`bin/audit`、`bin/batch`、`ext/forge-harness.ts`、`ext/logic.ts`、`tests/test_forge_harness.ts`、`tests/test_arbiter_pipeline.sh`）。
+- [`scripts/agy-daily-retro-remind.py`](scripts/agy-daily-retro-remind.py)：每晚 19:30 自动汇总当日活跃会话、Forge 轮次/耗时与 `metrics.json` 效率账本指标的只读复盘提醒脚本。
 
 ## 快速自检
 
-无需配置任何外部 API Key，即可在本地用内置离线 Mock 运行完整全链路回归测试（含共享 `sol`/`astra` 并发槽位租约、`gpt-6.3-astra` 按任务路由与 thinking 校验、headless 隔离、上游故障快切、Carbon 剪枝与多轮 `drop_issues` 回注、超时重试、防篡改快照与信号回收）：
+无需配置任何外部 API Key，即可在本地用内置离线 Mock 运行完整单元测试（16 项）与全链路回归测试（13 大场景，含共享 `sol`/`astra` 并发槽位租约、`gpt-6.3-astra` 按任务路由与 thinking 校验、Pi 扩展接线与工具压缩/越界拦截/停滞刹车、headless 隔离、分轮审查日志与 `metrics.json` 效率账本、上游故障快切、Carbon 剪枝与多轮 `drop_issues` 回注、超时重试、防篡改快照与信号回收）：
 
 ```bash
+node --test forge-runtime/tests/test_forge_harness.ts
 bash forge-runtime/tests/test_arbiter_pipeline.sh
 ```

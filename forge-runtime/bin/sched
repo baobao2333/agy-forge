@@ -468,6 +468,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 slug = chosen_model.replace("/", "-").replace(":", "-")
                 s_id = f"{s_id}-{slug}"
             pi_cmd.extend(["--session-dir", args.session_dir, "--session-id", s_id])
+        pi_env = os.environ.copy()  # Includes task/state/scope/status paths exported by bin/run.
+        ext_path = Path(__file__).resolve().parent.parent / "ext" / "forge-harness.ts"
+        if ext_path.is_file() and pi_env.get("FORGE_HARNESS_EXT") != "0":
+            pi_cmd.extend(["-e", str(ext_path)])
+            pi_env.update(FORGE_HARNESS_ENABLED="1", FORGE_HARNESS_ROLE="exec", FORGE_WORKTREE=os.getcwd())
+        else:
+            pi_env.pop("FORGE_HARNESS_ENABLED", None)
         pi_cmd.extend(args.pi_args)
 
         log_path = Path(args.log)
@@ -481,6 +488,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=pi_env,
                 start_new_session=True,
                 close_fds=True,
             )

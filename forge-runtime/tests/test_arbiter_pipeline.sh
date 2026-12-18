@@ -2,13 +2,20 @@
 # Run the real Forge pipeline with deterministic, offline Pi and AGY processes.
 set -euo pipefail
 src="$(cd "$(dirname "$0")/.." && pwd)"
-sandbox="$(mktemp -d "${TMPDIR:-/tmp}/forge-arbiter-test.XXXXXX")"
+# Keep the prefix short, but use the physical path for exact child path assertions.
+tmp_root="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+sandbox="$(mktemp -d "${tmp_root%/}/f.XXXXXX")"
 trap 'wait; rm -rf "$sandbox"' EXIT
 root="$sandbox/forge repo"
 mkdir -p "$root/bin" "$root/tasks" "$root/records" "$sandbox/mocks" "$sandbox/tmp"
-cp "$src"/bin/* "$root/bin/"
+# py_compile may leave a __pycache__ directory in bin/.
+for script in "$src"/bin/*; do
+  [ ! -f "$script" ] || cp "$script" "$root/bin/"
+done
+cp -R "$src/ext" "$root/ext"
 
 export TMPDIR="$sandbox/tmp" MOCK_ROOT="$root" PATH="$sandbox/mocks:$PATH"
+export FORGE_SCHED_DIR="$sandbox/default-sched" FORGE_EXEC_SCHED=wait SOL_MAX_PROCS=2
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_NAME=Forge GIT_COMMITTER_NAME=Forge
 export GIT_AUTHOR_EMAIL=forge@example.invalid GIT_COMMITTER_EMAIL=forge@example.invalid
@@ -17,7 +24,7 @@ export PI_REVIEW_LOGIC_MODEL=openai/gpt-6.3-astra PI_REVIEW_STYLE_MODEL=openai/g
 export PI_REVIEW_MODEL="$PI_REVIEW_LOGIC_MODEL" PI_AUDIT_MODEL=openai/gpt-6.3-astra
 export PI_LIGHT_MODEL=openai/gpt-6.2-sol
 export REVIEW_MODE=multi FRESH_ROUNDS=1 MAX_ROUNDS=3 TOP_AUDIT_LIGHT=0 TOP_AUDIT=1
-unset FORGE_GATE_HEAD
+unset FORGE_GATE_HEAD FORGE_HARNESS_EXT FORGE_HARNESS_ENABLED
 export AGY_BIN="$sandbox/mocks/agy" AGY_ARBITER_AGENT=pragmatic-arbiter
 export AGY_ARBITER_MODEL=gemini-4-carbon-medium ARBITER_ENABLED=1 ARBITER_MIN_ROUND=2 ARBITER_TIMEOUT=5
 
@@ -47,8 +54,22 @@ def issue(severity, msg, file="result.txt"):
 
 
 def emit(**text):
-    print(json.dumps(dict(type="message_end", message=dict(role="assistant", content=[
+    usage = dict(input=20, cacheRead=60, cacheWrite=20, output=10, totalTokens=110)
+    print(json.dumps(dict(type="message_end", message=dict(role="assistant", usage=usage, content=[
         dict(type="text", text=json.dumps(text))]))))
+
+
+def record_harness(name):
+    flags = [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
+    keys = ("ENABLED", "ROLE", "WORKTREE", "TASK_DIR", "STATE_DIR", "SCOPE_FILE", "ALLOW_STATUS_PATH")
+    env = {k: os.environ.get("FORGE_" + ("HARNESS_" if k in ("ENABLED", "ROLE") else "") + k) for k in keys}
+    (record / f"{name}.harness.json").write_text(json.dumps(dict(extensions=flags, **env)))
+
+
+def emit_tool(name, text, is_error=False):
+    result = dict(content=[dict(type="text", text=text)])
+    print(json.dumps(dict(type="tool_execution_end", toolName=name, result=result, isError=is_error)))
+    print(json.dumps(dict(type="message_end", message=dict(role="toolResult", toolName=name, **result))))
 
 
 if "--session-id" in args:
@@ -64,6 +85,16 @@ if "--session-id" in args:
     (record / f"exec-{round}.model").write_text(model)
     (record / f"exec-{round}.thinking").write_text(thinking)
     (record / f"exec-{round}.sid").write_text(sid)
+    record_harness(f"exec-{round}")
+    if mode == "harness":
+        emit(progress="starting")
+        emit_tool("edit", "old text not found", is_error=True)
+        emit_tool("write", "written")
+        emit_tool("bash", "head\ntail\n[forge-compact: test pointer]")
+        emit_tool("read", "🧪" * 4001)
+        print("non-JSON Pi diagnostic")
+        print('{"type":"message_end",')
+        emit(progress="finished")
     if mode == "parallel":
         (record / "at-barrier").touch()
         peer = root / "records" / ("parallel-b" if id == "parallel-a" else "parallel-a")
@@ -95,6 +126,12 @@ if "--session-id" in args:
             message=dict(role="assistant", content=[], stopReason="error", errorMessage="terminated: read ETIMEDOUT"),
         )))
         sys.exit(0)
+    elif mode == "harness-blocked":
+        legacy_log = root / "logs" / id / "review-logic.jsonl"
+        legacy_log.write_text(json.dumps(dict(type="message_end", message=dict(
+            role="assistant", usage=dict(input=4, cacheRead=16, output=2)))) + "\n")
+        (root / "tasks" / id / "status.json").write_text('{"state":"blocked","note":"环境: mock prerequisite unavailable"}')
+        sys.exit(0)
     elif mode == "sigterm":
         (record / "running").touch()
         time.sleep(15)
@@ -111,13 +148,17 @@ if prompt.startswith("你是 forge 流程中的 L2"):
     (record / "audit.prompt").write_text(prompt)
     (record / "audit.model").write_text(model)
     (record / "audit.thinking").write_text(args[args.index("--thinking") + 1])
+    record_harness("audit")
     emit(verdict="approve", summary_zh="audit checked", arch_risks=[], premise="audit premise")
     sys.exit(0)
 
 role = "style" if prompt.startswith("你是代码审查者 B") else "logic"
 assert prompt.startswith("你是代码审查者 ")
 (record / f"{role}-{round}.prompt").write_text(prompt)
-with (record / f"{role}-{round}.attempts").open("a") as fp:
+record_harness(f"{role}-{round}")
+attempts = record / f"{role}-{round}.attempts"
+retry_probe = mode == "harness" and role == "style" and round == 1 and not attempts.exists()
+with attempts.open("a") as fp:
     print("call", file=fp)
 if mode == "serial-finding":
     if role == "logic":
@@ -125,6 +166,9 @@ if mode == "serial-finding":
     with (record / "order").open("a") as fp:
         print(role, file=fp)
 if role == "style":
+    if mode == "harness":
+        emit(verdict="fail", issues=[issue("med", f"style finding round {round}")])
+        sys.exit(23 if retry_probe else 0)
     if mode == "serial-finding":
         emit(verdict="fail", issues=[issue("high", "style contract violation")])
         sys.exit(0)
@@ -159,6 +203,8 @@ elif mode == "empty-fail":
     sys.exit(0)
 elif mode == "oos-scope" and round == 1:
     issues = [issue("high", "caller in `z_target_symbol` missing guard", "outside_caller.txt")]
+elif mode == "harness":
+    issues = [issue("high", f"logic finding round {round}")]
 elif mode in ("simplify", "accept", "reraise", "narrow", "disabled") and round == 1:
     issues = [issue("low", "low noise"), issue("med", "first review blocker")]
     premise = "reuse repository mechanism"
@@ -263,7 +309,7 @@ elif mode == "oos-scope":
     assert "## Referenced symbol line index in snapshot" in context
     assert "outside_caller.txt:1:z_target_symbol" in context
     decision, keep = "narrow_fix", ids[:1]
-elif mode in ("reraise", "narrow") and round == "2":
+elif (mode in ("reraise", "narrow") and round == "2") or (mode == "harness" and round == "1"):
     decision, keep = "narrow_fix", ids[:1]
 elif mode in ("inconsistent", "bad-fix"):
     keep = ids[:1]
@@ -668,6 +714,7 @@ contains 'GPT_SLOTS_SATURATED' "$sandbox/rej.log"
 kill -TERM "$sig_run_pid"
 wait "$sig_run_pid" 2>/dev/null || true
 absent "$root/logs/sigtask/run.lock"
+json '.outcome == "ESCALATE" and .rounds == 1 and .exec.requests == 0' "$root/logs/sigtask/metrics.json"
 FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=1 "$root/bin/sched" status --json > "$sandbox/sched-killed.json"
 json '.occupied_exec_slots == 0 and .saturated == false' "$sandbox/sched-killed.json"
 
@@ -869,4 +916,86 @@ bad_mr_rc=0
 "$root/bin/mr-review" "$root" HEAD~1 HEAD --thinking minimal >/dev/null 2>"$sandbox/bad-mr.err" || bad_mr_rc=$?
 [ "$bad_mr_rc" = 2 ] || fail "expected mr-review --thinking minimal to fail with rc=2, got $bad_mr_rc"
 
-echo 'arbiter pipeline: all 12 offline scenarios passed'
+# 13. Default harness wiring (including spaces), round logs, token/tool accounting, and private gate feedback.
+make_task harness-rounds harness
+s="$root/logs/harness-rounds"; r="$root/records/harness-rounds"; t="$root/tasks/harness-rounds"
+printf 'result.txt\n' > "$t/scope"
+mkdir -p "$s/tool-outputs"
+touch "$s/tool-outputs/stale.txt" "$s/review-style-r99.jsonl"
+printf '{"type":"forge_review_run"}\n' > "$s/review-logic.jsonl"
+printf '{"stale":true}\n' > "$s/metrics.json"
+ARBITER_MIN_ROUND=1 run_expect 0 harness-rounds
+absent "$s/tool-outputs"
+absent "$s/review-style-r99.jsonl"
+absent "$s/review-logic.jsonl"
+for n in 1 2; do
+  json ".extensions == [\"$root/ext/forge-harness.ts\"] and .ENABLED == \"1\" and .ROLE == \"exec\"
+    and .WORKTREE == \"$root/worktrees/harness-rounds\" and .TASK_DIR == \"$t\" and .STATE_DIR == \"$s\"
+    and .SCOPE_FILE == \"$t/scope\" and .ALLOW_STATUS_PATH == \"$t/status.json\"" "$r/exec-$n.harness.json"
+  for role in logic style; do
+    contains "$role finding round $n" "$s/review-$role-r$n.jsonl"
+    json ".extensions == [\"$root/ext/forge-harness.ts\"] and .ENABLED == \"1\" and .ROLE == \"review\" and .STATE_DIR == \"$s\"" "$r/$role-$n.harness.json"
+  done
+done
+json ".extensions == [\"$root/ext/forge-harness.ts\"] and .ENABLED == \"1\" and .ROLE == \"review\" and .STATE_DIR == \"$s\"" "$r/audit.harness.json"
+json '.task == "harness-rounds" and .outcome == "READY" and .rounds == 2 and .exec_model == "openai/gpt-6.2-sol"
+  and .wall_seconds >= 0 and .churn == 2 and .diff_bytes > 0
+  and .exec == {requests:4, raw_tokens:440, uncached_input:80, cache_read:240, cache_write:80, output_tokens:40,
+                cache_hit_pct:60, tool_calls:8, edit_calls:4, edit_errors:2, big_tool_results_gt15k:2, compacted_tool_results:2}
+  and .review == {runs:5, requests:5, raw_tokens:550, uncached_input:100, cache_read:300, output_tokens:50, cache_hit_pct:60}
+  and .arbiter == {rounds:2, decisions:{narrow_fix:1, accept_as_is:1}, kept_by_reviewer:{logic:1, style:0}, rebut_by_reviewer:{logic:1, style:2}}' "$s/metrics.json"
+line_is 2 'READY  (merge: bin/merge harness-rounds)' "$s/summary.txt"
+json '.outcome == "ESCALATE" and .review.runs == 6 and .review.requests == 6' "$root/logs/crash/metrics.json"
+
+make_task harness-feedback pass
+s="$root/logs/harness-feedback"; r="$root/records/harness-feedback"; t="$root/tasks/harness-feedback"
+cat > "$t/check.sh" <<'SH'
+if grep -q 'round 1' result.txt; then
+  for n in $(seq 1 44); do printf 'PUBLIC_CHECK_LINE_%02d\n' "$n"; done
+  exit 1
+fi
+SH
+cat > "$t/smoke.sh" <<'SH'
+if grep -q 'round 1' result.txt; then
+  for n in $(seq 1 25); do printf 'PUBLIC_SMOKE_LINE_%02d\n' "$n"; done
+  exit 1
+fi
+SH
+cat > "$root/accept/harness-feedback/check.sh" <<'SH'
+if grep -q 'round 1' result.txt; then
+  echo PRIVATE_HEAD_MUST_NOT_APPEAR
+  for n in $(seq 1 10); do printf 'HIDDEN_TAIL_%02d\n' "$n"; done
+  printf 'Hidden diagnostic: %s; logs/harness-feedback/accept.out; accept/harness-feedback/check.sh\n' "$0"
+  exit 1
+fi
+SH
+FORGE_HARNESS_EXT=0 FORGE_SCOPE_FILE="$t/missing" MAX_ROUNDS=2 run_expect 0 harness-feedback
+for name in exec-1 exec-2 logic-2 style-2; do
+  json '.extensions == [] and .ENABLED != "1"' "$r/$name.harness.json"
+done
+json '.SCOPE_FILE == null' "$r/exec-1.harness.json"
+prompt="$r/exec-2.prompt"
+for line in PUBLIC_CHECK_LINE_01 PUBLIC_CHECK_LINE_12 PUBLIC_CHECK_LINE_25 PUBLIC_CHECK_LINE_44; do contains "$line" "$prompt"; done
+excludes PUBLIC_CHECK_LINE_13 "$prompt"
+excludes PUBLIC_CHECK_LINE_24 "$prompt"
+for n in $(seq 1 25); do
+  marker="$(printf 'PUBLIC_SMOKE_LINE_%02d' "$n")"
+  [ "$(grep -Fc "$marker" "$prompt")" = 1 ] || fail "missing or duplicated smoke line $marker"
+done
+contains "$s/check.out" "$prompt"
+contains "$s/smoke.out" "$prompt"
+contains 'HIDDEN_TAIL_10' "$prompt"
+excludes HIDDEN_TAIL_01 "$prompt"
+excludes PRIVATE_HEAD_MUST_NOT_APPEAR "$prompt"
+excludes accept.out "$prompt"
+excludes 'accept/' "$prompt"
+
+make_task harness-blocked harness-blocked
+run_expect 2 harness-blocked
+s="$root/logs/harness-blocked"
+line_is 1 'BLOCKED  needs decision' "$s/summary.txt"
+json '.outcome == "BLOCKED" and .rounds == 1 and .churn == 0 and .exec.requests == 0
+  and .review == {runs:1, requests:1, raw_tokens:22, uncached_input:4, cache_read:16, output_tokens:2, cache_hit_pct:80}
+  and .arbiter.rounds == 0' "$s/metrics.json"
+
+echo 'arbiter pipeline: all 13 offline scenarios passed'

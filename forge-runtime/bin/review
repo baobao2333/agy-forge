@@ -149,10 +149,14 @@ extract_json() {
 }
 
 run_reviewer() {
-  local logfile="$1" model="$2" prompt="$3" attempt out
+  local logfile="$1" model="$2" prompt="$3" attempt out rc
+  local attempt_log="$review_tmp/${logfile##*/}"
   for attempt in 1 2; do
-    if ( cd "$wt" && pi_run 1800 "$logfile" --no-session --model "$model" ${review_targs[@]+"${review_targs[@]}"} --tools read,grep,find,ls "$prompt" ) \
-      && out="$(extract_json "$logfile")"; then
+    rc=0
+    ( cd "$wt" && pi_run 1800 "$attempt_log" --no-session --model "$model" ${review_targs[@]+"${review_targs[@]}"} --tools read,grep,find,ls "$prompt" ) || rc=$?
+    # Keep all attempts for usage accounting, but parse only this attempt's verdict.
+    { printf '%s\n' '{"type":"forge_review_run"}' && cat "$attempt_log" && printf '\n'; } >> "$logfile" || return 1
+    if [ "$rc" = 0 ] && out="$(extract_json "$attempt_log")"; then
       printf '%s\n' "$out"
       return 0
     fi
@@ -160,8 +164,8 @@ run_reviewer() {
   return 1
 }
 
-logic_log="$state/review-logic.jsonl"
-style_log="$state/review-style.jsonl"
+logic_log="$state/review-logic-r${cur_round}.jsonl"
+style_log="$state/review-style-r${cur_round}.jsonl"
 logic_res="$review_tmp/logic.result"
 style_res="$review_tmp/style.result"
 logic_model="$PI_REVIEW_LOGIC_MODEL"

@@ -61,7 +61,8 @@ TOP_AUDIT="${TOP_AUDIT:-0}"
 # pi_run <timeout_s> <log> <pi args...>: run pi non-interactively with headless prompt/tool isolation and hard timeout
 pi_run() {
   local to="$1" log="$2"; shift 2
-  local margs=() sargs=()
+  local margs=() sargs=() eargs=()
+  local enabled=0
   local has_model=0 has_sys=0 arg
   for arg in "$@"; do
     [ "$arg" = "--model" ] && has_model=1
@@ -73,9 +74,14 @@ pi_run() {
   if [ "$has_sys" = 0 ]; then
     sargs=(--system-prompt "${FORGE_PI_SYSTEM_PROMPT:-$FORGE_REVIEW_SYSTEM_PROMPT}")
   fi
-  perl -e 'alarm shift; exec @ARGV' "$to" pi -p --mode json \
+  if [ -f "$FORGE/ext/forge-harness.ts" ] && [ "${FORGE_HARNESS_EXT:-1}" != 0 ]; then
+    eargs=(-e "$FORGE/ext/forge-harness.ts")
+    enabled=1
+  fi
+  FORGE_HARNESS_ENABLED="$enabled" FORGE_HARNESS_ROLE=review FORGE_STATE_DIR="$state" \
+    perl -e 'alarm shift; exec @ARGV' "$to" pi -p --mode json \
     --no-skills --no-prompt-templates --no-themes --no-mcp \
-    ${sargs[@]+"${sargs[@]}"} ${margs[@]+"${margs[@]}"} "$@" > "$log" 2>&1
+    ${sargs[@]+"${sargs[@]}"} ${margs[@]+"${margs[@]}"} ${eargs[@]+"${eargs[@]}"} "$@" > "$log" 2>&1
 }
 
 # lasttext <log>: final assistant text from a pi json event stream (ignores non-JSON warning lines)

@@ -114,14 +114,27 @@ def _count_sessions_today(today_local: datetime.date) -> int | None:
     return len(seen) if any_source_ok else None
 
 
-def _forge_stats_today(today_str: str) -> tuple[int, float, int, list[str]]:
+def _forge_stats_today(today_str: str) -> tuple[int, float, int, list[str], dict[str, float | int]]:
     logs_dir = Path.home() / "forge" / "logs"
+    empty_ledger: dict[str, float | int] = {
+        "with_metrics": 0,
+        "ready": 0,
+        "exec_requests": 0,
+        "exec_raw_tokens": 0,
+        "exec_uncached": 0,
+        "exec_cache_read": 0,
+        "exec_cache_write": 0,
+        "review_raw_tokens": 0,
+        "big_results": 0,
+        "compacted_results": 0,
+    }
     if not logs_dir.is_dir():
-        return 0, 0.0, 0, []
+        return 0, 0.0, 0, [], empty_ledger
     count = 0
     total_min = 0.0
     multi_round = 0
     highlights: list[str] = []
+    ledger = dict(empty_ledger)
     for entry in sorted(logs_dir.iterdir(), key=lambda p: p.stat().st_mtime):
         if not entry.is_dir() or entry.name.startswith("."):
             continue
@@ -138,15 +151,41 @@ def _forge_stats_today(today_str: str) -> tuple[int, float, int, list[str]]:
         total_min += dur
         if (entry / "round-2.txt").exists():
             multi_round += 1
-        highlights.append(f"- `{entry.name}`：{dur:.1f} 分钟")
-    return count, total_min, multi_round, highlights
+        metric_note = ""
+        mpath = entry / "metrics.json"
+        if mpath.is_file():
+            try:
+                m = json.loads(mpath.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(m, dict):
+                    ex = m.get("exec") if isinstance(m.get("exec"), dict) else {}
+                    rv = m.get("review") if isinstance(m.get("review"), dict) else {}
+                    ledger["with_metrics"] += 1
+                    if m.get("outcome") == "READY":
+                        ledger["ready"] += 1
+                    reqs = int(ex.get("requests", 0) or 0)
+                    raw_tok = int(ex.get("raw_tokens", 0) or 0)
+                    rev_tok = int(rv.get("raw_tokens", 0) or 0)
+                    compacted = int(ex.get("compacted_tool_results", 0) or 0)
+                    ledger["exec_requests"] += reqs
+                    ledger["exec_raw_tokens"] += raw_tok
+                    ledger["exec_uncached"] += int(ex.get("uncached_input", 0) or 0)
+                    ledger["exec_cache_read"] += int(ex.get("cache_read", 0) or 0)
+                    ledger["exec_cache_write"] += int(ex.get("cache_write", 0) or 0)
+                    ledger["review_raw_tokens"] += rev_tok
+                    ledger["big_results"] += int(ex.get("big_tool_results_gt15k", 0) or 0)
+                    ledger["compacted_results"] += compacted
+                    metric_note = f" | {m.get('outcome', '?')} · {reqs} req · {(raw_tok + rev_tok) / 1e6:.2f}M tok · compact={compacted}"
+            except Exception:
+                pass
+        highlights.append(f"- `{entry.name}`：{dur:.1f} 分钟{metric_note}")
+    return count, total_min, multi_round, highlights, ledger
 
 
 def main() -> int:
     now = datetime.datetime.now().astimezone()
     today_str = now.strftime("%Y-%m-%d")
     sessions_cnt = _count_sessions_today(now.date())
-    forge_cnt, forge_min, multi_cnt, highlights = _forge_stats_today(today_str)
+    forge_cnt, forge_min, multi_cnt, highlights, ledger = _forge_stats_today(today_str)
 
     if sessions_cnt == 0 and forge_cnt == 0:
         # Quiet day with zero activity: skip noisy notification.
@@ -158,12 +197,25 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     brief_path = out_dir / f"retro-{today_str}.md"
 
+    ledger_lines: list[str] = []
+    if ledger["with_metrics"]:
+        tot_in = int(ledger["exec_uncached"]) + int(ledger["exec_cache_read"]) + int(ledger["exec_cache_write"])
+        hit_pct = (100.0 * int(ledger["exec_cache_read"]) / tot_in) if tot_in else 0.0
+        tot_tok_m = (int(ledger["exec_raw_tokens"]) + int(ledger["review_raw_tokens"])) / 1e6
+        avg_req = int(ledger["exec_requests"]) / int(ledger["with_metrics"])
+        ledger_lines.append(
+            f"- 今日 Forge 效率账本（{ledger['with_metrics']} 单含指标，READY {ledger['ready']}）："
+            f"总 Token {tot_tok_m:.2f}M（执行 {int(ledger['exec_raw_tokens'])/1e6:.2f}M / 审查 {int(ledger['review_raw_tokens'])/1e6:.2f}M），"
+            f"单均请求 {avg_req:.1f} 次，执行缓存命中 {hit_pct:.1f}%，工具瘦身 {ledger['compacted_results']} 次 / >15KB {ledger['big_results']} 次"
+        )
+
     lines = [
         f"# 每日工作复盘速览（{today_str}）",
         "",
         f"- 生成时间：{now.strftime('%Y-%m-%d %H:%M:%S %Z')}",
         f"- 今日活跃主会话：**{sessions_label}** 个",
         f"- 今日 Forge 任务：**{forge_cnt}** 单（累计 {forge_min:.1f} 分钟，单均 {avg_min:.1f} 分钟，多轮 {multi_cnt}/{forge_cnt}）",
+        *ledger_lines,
         "",
         "## 建议复盘三问",
         "1. 今天哪些隐性工程先验（线上存量兼容、奥卡姆剃刀、源头数据治理）还没写进全局规则或 <10s 契约单测？",
