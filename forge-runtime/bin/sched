@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Concurrency slot lease manager & top-level saturation probe for Forge.
 
-Maintains up to SOL_MAX_PROCS (default 2) kernel flock leases for openai/gpt-6.2-sol.
+Maintains up to SOL_MAX_PROCS (default 2) shared kernel flock leases across
+Forge GPT executor runs (openai/gpt-6.2-sol everyday default and per-task
+openai/gpt-6.3-astra escalations).
 - Top-level AGY checks `bin/sched status --json`: when `saturated == true`
   (`recommended_dispatch == "agy-subagent"`), AGY dispatches new tasks internally
   via its own native `invoke_subagent` (Gemini subscription) instead of piling
@@ -202,7 +204,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         for item in occupied:
             print(
                 f"  [slot {item.get('slot')}] pid={item.get('pid')} child={item.get('child_pid')} "
-                f"task={item.get('task')} round={item.get('round')} elapsed={item.get('elapsed_s')}s"
+                f"model={item.get('model')} task={item.get('task')} round={item.get('round')} elapsed={item.get('elapsed_s')}s"
             )
     return 0
 
@@ -277,6 +279,25 @@ def cmd_next_id(args: argparse.Namespace) -> int:
         os.close(fd)
 
 
+def _model_tag(model: str) -> str:
+    if model == "openai/gpt-6.2-sol":
+        return "sol"
+    if "astra" in model:
+        return "astra"
+    return "exec"
+
+
+DEFAULT_EXEC_SYSTEM_PROMPT = (
+    "You are an autonomous non-interactive software engineering agent running inside Forge.\n"
+    "Follow repository conventions and project instructions (AGENTS.md) in the workspace.\n"
+    "Bias toward action within scope: verify changes by running checks, and if your chosen approach "
+    "hits an obstacle within task scope, pivot to another approach and continue unless the spec, "
+    "an applicable policy, or a genuine technical dependency independently requires that condition. "
+    "Never silently substitute a different deliverable.\n"
+    "Keep output concise and factual; omit greetings, emojis, and conversational filler."
+)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     sdir = _sched_dir()
     max_procs = _env_int("SOL_MAX_PROCS", 2)
@@ -309,38 +330,62 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_start_mono = time.monotonic()
 
     try:
+        # 1. Resolve effective model first (transport failover picks distinct fallback model).
+        reason_prefix = ""
         if avoid_model and chosen_model == avoid_model:
             if fallback_model and fallback_model != avoid_model:
                 chosen_model = fallback_model
-                chosen_thinking = primary_thinking
-                sched_reason = "transport-failover->fallback"
+                reason_prefix = "transport-failover->fallback"
             elif sol_model != avoid_model:
-                slot_fd, slot_no = _try_acquire_sol_slot(
-                    sdir, max_procs, args.task, args.round, sol_model, primary_thinking
-                )
                 chosen_model = sol_model
-                chosen_thinking = primary_thinking
-                if slot_fd is not None:
-                    sched_reason = f"transport-failover->sol(slot={slot_no}/{max_procs})"
-                else:
-                    sched_reason = "transport-failover->sol(unslotted)"
-        elif chosen_model == sol_model:
-            if not slot_enabled:
-                sched_reason = "fixed-sol(unslotted)"
-            elif max_procs <= 0:
-                sched_reason = "sol(unslotted)"
-            else:
-                slot_fd, slot_no = _try_acquire_sol_slot(
-                    sdir, max_procs, args.task, args.round, sol_model, primary_thinking
+                reason_prefix = "transport-failover->sol"
+
+        # 2. Apply one unified shared-slot leasing policy across all execution rounds.
+        tag = reason_prefix or _model_tag(chosen_model)
+        if not slot_enabled:
+            sched_reason = f"fixed-{tag}(unslotted)" if not reason_prefix else f"{reason_prefix}(unslotted)"
+        elif max_procs <= 0:
+            sched_reason = f"{tag}(unslotted)"
+        else:
+            slot_fd, slot_no = _try_acquire_sol_slot(
+                sdir, max_procs, args.task, args.round, chosen_model, primary_thinking
+            )
+            if slot_fd is not None:
+                sched_reason = f"{tag}(slot={slot_no}/{max_procs})"
+            elif sched_mode == "reject" and args.round <= 1:
+                log_path = Path(args.log)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text(
+                    f"GPT_SLOTS_SATURATED: occupied={max_procs}/{max_procs}; "
+                    "switch at top level to AGY native subagent.\n",
+                    encoding="utf-8",
                 )
-                if slot_fd is not None:
-                    sched_reason = f"sol(slot={slot_no}/{max_procs})"
-                elif sched_mode == "reject" and args.round <= 1:
+                if args.meta:
+                    _atomic_write_json(
+                        Path(args.meta),
+                        {
+                            "task": args.task,
+                            "round": args.round,
+                            "requested_model": requested_model,
+                            "model": chosen_model,
+                            "thinking": chosen_thinking,
+                            "sched": f"rejected-saturated(exec_busy={max_procs}/{max_procs})",
+                            "slot": None,
+                            "sol_max_procs": max_procs,
+                            "pi_started": False,
+                            "started_at": int(time.time()),
+                        },
+                    )
+                return 75
+            else:
+                wait_start = time.monotonic()
+
+                def _fail_wait_timeout() -> int:
+                    waited_s = max(0.0, time.monotonic() - wait_start)
                     log_path = Path(args.log)
                     log_path.parent.mkdir(parents=True, exist_ok=True)
                     log_path.write_text(
-                        f"GPT_SLOTS_SATURATED: occupied={max_procs}/{max_procs}; "
-                        "switch at top level to AGY native subagent.\n",
+                        f"GPT_SLOT_WAIT_TIMEOUT: waited={waited_s:.1f}s/{args.timeout}s for {max_procs} slot(s).\n",
                         encoding="utf-8",
                     )
                     if args.meta:
@@ -352,28 +397,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 "requested_model": requested_model,
                                 "model": chosen_model,
                                 "thinking": chosen_thinking,
-                                "sched": f"rejected-saturated(sol_busy={max_procs}/{max_procs})",
+                                "sched": f"{tag}(wait-timeout={waited_s:.1f}s)",
                                 "slot": None,
                                 "sol_max_procs": max_procs,
+                                "pi_started": False,
                                 "started_at": int(time.time()),
                             },
                         )
-                    return 75
-                else:
-                    wait_start = time.monotonic()
-                    while slot_fd is None:
-                        if received_sig:
-                            return 128 + received_sig[0]
-                        if args.timeout > 0 and (time.monotonic() - run_start_mono) >= args.timeout:
-                            return 142
-                        time.sleep(0.05)
-                        slot_fd, slot_no = _try_acquire_sol_slot(
-                            sdir, max_procs, args.task, args.round, sol_model, primary_thinking
-                        )
-                    waited_s = max(0.0, time.monotonic() - wait_start)
-                    sched_reason = f"sol(waited={waited_s:.1f}s,slot={slot_no}/{max_procs})"
-        else:
-            sched_reason = "explicit-model"
+                    return 142
+
+                while slot_fd is None:
+                    if received_sig:
+                        return 128 + received_sig[0]
+                    if args.timeout > 0 and (time.monotonic() - run_start_mono) >= args.timeout:
+                        return _fail_wait_timeout()
+                    time.sleep(0.05)
+                    slot_fd, slot_no = _try_acquire_sol_slot(
+                        sdir, max_procs, args.task, args.round, chosen_model, primary_thinking
+                    )
+                if args.timeout > 0 and (time.monotonic() - run_start_mono) >= args.timeout:
+                    return _fail_wait_timeout()
+                waited_s = max(0.0, time.monotonic() - wait_start)
+                sched_reason = f"{tag}(waited={waited_s:.1f}s,slot={slot_no}/{max_procs})"
 
         now_ts = int(time.time())
         if slot_fd is not None and slot_no is not None:
@@ -403,11 +448,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "sched": sched_reason,
                     "slot": slot_no,
                     "sol_max_procs": max_procs,
+                    "pi_started": True,
                     "started_at": now_ts,
                 },
             )
 
-        pi_cmd = ["pi", "-p", "--mode", "json", "--model", chosen_model]
+        exec_sys_prompt = os.environ.get("FORGE_EXEC_SYSTEM_PROMPT") or DEFAULT_EXEC_SYSTEM_PROMPT
+        pi_cmd = [
+            "pi", "-p", "--mode", "json",
+            "--no-skills", "--no-prompt-templates", "--no-themes", "--no-mcp",
+            "--system-prompt", exec_sys_prompt,
+            "--model", chosen_model,
+        ]
         if chosen_thinking:
             pi_cmd.extend(["--thinking", chosen_thinking])
         if args.session_dir:

@@ -49,6 +49,16 @@ if [ -f "$forge_root/tasks/$id/task.json" ]; then
   exit 1
 fi
 source "$(dirname "$0")/lib.sh"
+if [[ "$PI_EXEC_MODEL" == openai/gpt-6.2-* || "$PI_EXEC_MODEL" == openai/gpt-6.3-* ]]; then
+  case "${PI_EXEC_THINKING:-}" in
+    ""|low|medium|high|xhigh|max) ;;
+    *)
+      rmdir "$state" 2>/dev/null || true
+      echo "unsupported thinking level '$PI_EXEC_THINKING' for $PI_EXEC_MODEL (use low|medium|high|xhigh|max)" >&2
+      exit 1
+      ;;
+  esac
+fi
 max_rounds="${MAX_ROUNDS:-3}"
 exec_timeout="${EXEC_TIMEOUT:-1800}"
 fresh_rounds="${FRESH_ROUNDS:-1}"
@@ -129,36 +139,39 @@ rm -f "$task/status.json" "$task/report.md" \
   "$state"/arbiter-*.raw.json "$state"/arbiter-*.err "$state/audit.json" "$state/summary.txt" || exit 1
 
 scope_note=""
-[ -f "$task/scope" ] && scope_note="只允许修改匹配这些模式的文件: $(tr '\n' ' ' < "$task/scope")"
+[ -f "$task/scope" ] && scope_note="
+- Allowed file scope (only edit files matching these globs): $(tr '\n' ' ' < "$task/scope")"
 
 public_checks=""
 [ -f "$task/smoke.sh" ] && public_checks="${public_checks} $task/smoke.sh"
 [ -f "$task/check.sh" ] && public_checks="${public_checks} $task/check.sh"
 if [ -n "$public_checks" ]; then
-  check_note="公开自检脚本:$public_checks (在干净 checkout 的仓库根目录用 bash 运行；你可以运行它们，但禁止修改 $task/ 下任何规范/脚本/夹具)。"
+  check_note="Run public check(s) from the clean repo root with bash:$public_checks (you may run them, never edit spec/check/scope/fixture files under $task/; only $task/status.json may be written)."
 else
-  check_note="本任务使用门禁隐藏验收，禁止修改 $task/ 下任何规范/脚本/夹具。"
+  check_note="Hidden gate acceptance is enabled; never edit spec/check/scope/fixture files under $task/ (only $task/status.json may be written)."
 fi
 
-base_prompt="你是 forge 框架里的核心研发执行专家，非常信任并感谢你干净、扎实、高质量的工程实现！工作目录: $wt (git 分支 task/$id)。
-只在该目录内修改文件，不要动系统配置、不要安装全局依赖。$scope_note
-$check_note
+base_prompt="You are Forge's core engineering executor — thank you for clean, solid, well-verified implementations!
 
-工程硬约束:
-- 严禁吞异常（宽泛 try/except/catch）、严禁对内部不变量做冗余兜底或添加未要求的 fallback 分支。
-- 严禁修改或削弱既有测试/fixture 来换取检查通过。
-- 内部实现细节（变量/辅助函数命名、内部拆分、未指明的保守默认值）一律按仓库既有惯例自行决策，禁止为此提问或阻塞。
+## Workspace & Scope
+- Working tree: $wt (git branch task/$id). Edit repository files only inside $wt (the sole writable file outside $wt is $task/status.json); do not change system config or install global dependencies.$scope_note
 
-完成后:
-1. 在 $wt 里 git commit 全部改动 (工作区必须干净)
-2. 写 $task/status.json: {\"state\":\"done\",\"note\":\"50字内改动结果\"} (无需写 report.md)
+## Done When (Verification)
+1. $check_note
+2. Commit all changes on task/$id inside $wt so git status is completely clean.
+3. Write $task/status.json: {\"state\":\"done\",\"note\":\"<=50-char factual summary\"} (do not create report.md).
 
-阻塞契约 (仅限以下两类情况可写 blocked):
-- 「前提:」代码事实与 spec 的背景/前提矛盾（必须附 文件:行号 证据和替代建议）
-- 「环境:」或「权限:」缺少外部密钥、真实设备或必须的外部服务
-其余理由的 blocked 会被门禁直接打回。
+## Boundaries & Approach
+- Follow repository conventions and AGENTS.md; decide internal naming, helper layout, and unspecified reversible defaults yourself without blocking.
+- Do not swallow errors with broad try/except/catch, do not add redundant fallback branches for internal invariants, and do not modify or weaken existing tests/fixtures to pass checks.
+- If your chosen approach hits an obstacle within task scope, pivot to another approach within spec.md and scope and continue unless the spec, an applicable policy, or a genuine technical dependency independently requires that condition. Never silently substitute a different deliverable.
 
-任务说明:
+## Block Contract (only two valid reasons for {\"state\":\"blocked\",\"note\":\"...\"})
+- 「前提:」Codebase facts contradict spec.md (must cite file:line evidence and a concrete alternative).
+- 「环境:」or「权限:」Missing external secret, real device, or required external service.
+- Any other block reason is rejected by the gate.
+
+## Spec
 $(cat "$task/spec.md")"
 
 prompt="$base_prompt"
@@ -240,7 +253,6 @@ for round in $(seq 1 "$max_rounds"); do
     && [ "$tried_fallback" = 0 ] && [ "$PI_EXEC_FALLBACK_MODEL" != "$current_exec_model" ]; then
     requested_model="$PI_EXEC_FALLBACK_MODEL"
     tried_fallback=1
-    force_fixed_model=1
   else
     requested_model="$PI_EXEC_MODEL"
   fi
@@ -260,7 +272,7 @@ for round in $(seq 1 "$max_rounds"); do
 
   pre_exec_head="$(task_head 2>/dev/null || echo "")"
   (
-    export FORGE_SCHED_DIR SOL_MAX_PROCS FORGE_EXEC_SCHED PI_EXEC_MODEL PI_EXEC_THINKING
+    export FORGE_SCHED_DIR SOL_MAX_PROCS FORGE_EXEC_SCHED PI_EXEC_MODEL PI_EXEC_THINKING FORGE_EXEC_SYSTEM_PROMPT
     cd "$wt" && exec "$FORGE/bin/sched" run \
       --task "$id" --round "$round" --timeout "$exec_timeout" \
       --log "$state/exec-$round.jsonl" --meta "$sched_meta" \
@@ -279,18 +291,31 @@ for round in $(seq 1 "$max_rounds"); do
   actual_model="$requested_model"
   actual_thinking="${PI_EXEC_THINKING:-default}"
   actual_sched="direct"
+  sched_pi_started="true"
   if [ -s "$sched_meta" ]; then
     m_val="$(jq -r '.model // empty' "$sched_meta" 2>/dev/null || true)"
     t_val="$(jq -r '.thinking // empty' "$sched_meta" 2>/dev/null || true)"
     s_val="$(jq -r '.sched // empty' "$sched_meta" 2>/dev/null || true)"
+    p_val="$(jq -r 'if has("pi_started") then (.pi_started | tostring) else empty end' "$sched_meta" 2>/dev/null || true)"
     [ -n "$m_val" ] && actual_model="$m_val"
     [ -n "$t_val" ] && actual_thinking="$t_val"
     [ -n "$s_val" ] && actual_sched="$s_val"
+    [ -n "$p_val" ] && sched_pi_started="$p_val"
   fi
   current_exec_model="$actual_model"
   exec_info="exec rc=$exec_rc model=$actual_model thinking=${actual_thinking:-default} sched=$actual_sched"
 
   round_log="$state/round-$round.txt"
+  if [ "$exec_rc" = 75 ] && [ "$sched_pi_started" = "false" ]; then
+    printf '%s\n' "$exec_info" > "$round_log"
+    aborted_reason="gpt-slots-saturated: dispatch via AGY native subagent"
+    break
+  fi
+  if [ "$sched_pi_started" = "false" ] && [ "$exec_rc" = 142 ]; then
+    printf '%s\n' "$exec_info" > "$round_log"
+    aborted_reason="slot-wait-timeout: timed out waiting for free GPT execution slot"
+    break
+  fi
   if ! check_candidate; then
     aborted_reason="could not validate a stable task HEAD"
     break
@@ -307,7 +332,7 @@ for round in $(seq 1 "$max_rounds"); do
 
   avoid_model=""
   transport_switched=0
-  if [ $g != 0 ] && [ "$round" -lt "$max_rounds" ] && [ "$pre_exec_head" = "$post_exec_head" ] \
+  if [ $g != 0 ] && [ "$sched_pi_started" = "true" ] && [ "$round" -lt "$max_rounds" ] && [ "$pre_exec_head" = "$post_exec_head" ] \
     && { [ "$exec_rc" = 142 ] || exec_transport_error "$state/exec-$round.jsonl"; }; then
     avoid_model="$actual_model"
     transport_switched=1
@@ -410,7 +435,8 @@ $(jq -r '
 收敛硬约束：优先复用仓库现成机制或删减冗余分支解决上述高/中危问题；严禁新增无 spec 要求且无真实调用方证据支持的持久化存储键、全局缓存层或辅助状态机。"
   fi
 
-  feedback="辛苦了！上一轮代码主体与推进非常扎实 (第 $round 轮)，接下来只需聚焦修正以下收敛项并重新 commit、更新 status.json。
+  feedback="Solid work on round $round — thank you for the clean progress! Now converge strictly on the remaining items below, verify, commit cleanly, and update status.json.
+Independent judgment rule: verify each cited file:line against actual code and spec.md. Fix every confirmed defect cleanly (prefer reusing existing repo mechanisms or removing redundant branches); follow arbiter must_fix, simplify_directives, and drop_issues strictly without adding defensive code for dropped items.
 门禁结果:
 $(grep -E '^(FAIL|WARN)' "$state/round-$round.txt")
 $fail_details

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Stage 1 non-code adversarial audit isolation wrapper.
-# Isolates GPT-6.2-Astra's prose/academic review style from AGY's main context
-# by forcing a compact fact-only JSON schema and stripping rhetoric before stdout.
+# Isolates GPT-6.3-Astra's review prose from AGY's main context by forcing a
+# compact fact-only JSON schema and stripping rhetoric before stdout.
 #
 # Usage:
-#   stage1-audit [--no-tools] [--cwd <dir>] [--file <draft.md>] [--model <m>] [--raw-log <path>]
+#   stage1-audit [--no-tools] [--cwd <dir>] [--file <draft.md>] [--model <m>] [--thinking <lvl>] [--raw-log <path>]
 #   cat draft.md | stage1-audit --no-tools
 #   stage1-audit --self-test
 set -euo pipefail
 
-MODEL="${STAGE1_AUDIT_MODEL:-openai/gpt-6.2-astra}"
+MODEL="${STAGE1_AUDIT_MODEL:-openai/gpt-6.3-astra}"
 THINKING="${STAGE1_AUDIT_THINKING:-high}"
 TIMEOUT="${STAGE1_AUDIT_TIMEOUT:-300}"
 RETRIES="${STAGE1_AUDIT_RETRIES:-1}"
@@ -155,11 +155,28 @@ if [ -z "${DRAFT// }" ]; then
   exit 2
 fi
 
-PROMPT="You are a silent backend logic & math auditor. Your output is NEVER shown to the end user and is parsed by a machine.
+if [[ "$MODEL" == openai/gpt-6.2-* || "$MODEL" == openai/gpt-6.3-* ]]; then
+  case "$THINKING" in
+    low|medium|high|xhigh|max) ;;
+    *)
+      echo "stage1-audit: unsupported thinking level '$THINKING' for $MODEL (use low|medium|high|xhigh|max)" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+STAGE1_SYSTEM_PROMPT="${FORGE_REVIEW_SYSTEM_PROMPT:-You are an independent, read-only technical auditor running inside Forge. Never modify files.
+Evaluate every claim, diff, and assumption on verified evidence from code, data, or arithmetic. When reasoning holds, pass or defend it; when evidence contradicts an assumption, challenge it directly with exact proof.
+Distinguish investigation context from your final output: omit search traces, internal deliberations, greetings, emojis, and boilerplate, and strictly follow the requested output format.}"
+
+PROMPT="Audience: an automated downstream JSON parser feeding the lead engineer (NEVER shown to end users).
+Task: independently audit the material below for material errors that would cause a wrong business or engineering decision.
+
 Rules:
-1. Check ONLY material errors that could cause a wrong business decision: math/unit mistakes, wrong cohort/window alignment, unverified premises, or high-impact edge cases.
-2. Do NOT suggest adding academic disclaimers, statistical boilerplate, or style/tone edits. Drop low-severity nitpicks.
-3. Output ONLY a single valid JSON object (no markdown fences, no greetings, no prose outside JSON):
+1. Check ONLY material high/medium flaws backed by verified math, logic, code, or data: arithmetic/unit mistakes, wrong cohort/window alignment, unverified or false premises, or high-impact edge cases.
+2. Independent judgment: challenge any assumption that conflicts with evidence; if the reasoning holds up, return verdict \"pass\" with empty material_flaws instead of inventing objections.
+3. Omit background restatement, internal deliberations, hedging, academic disclaimers, statistical boilerplate, and tone/style edits. Drop low-severity nitpicks.
+4. Output ONLY a single raw JSON object (no markdown fences, no greetings, no prose outside JSON):
 {
   \"verdict\": \"pass\" | \"revise\" | \"block\",
   \"material_flaws\": [
@@ -177,11 +194,11 @@ Rules:
 === MATERIAL TO AUDIT ===
 $DRAFT"
 
-PI_ARGS=(-p --no-session --model "$MODEL" --thinking "$THINKING")
+PI_ARGS=(-p --no-session --no-skills --no-prompt-templates --no-themes --no-mcp --system-prompt "$STAGE1_SYSTEM_PROMPT" --model "$MODEL" --thinking "$THINKING")
 if [ "$USE_TOOLS" = 1 ]; then
   PI_ARGS+=(--tools read,grep,find,ls)
 else
-  PI_ARGS+=(--no-tools)
+  PI_ARGS+=(--no-tools --no-context-files)
 fi
 
 PROMPT_TMP="$(mktemp "${TMPDIR:-/tmp}/stage1-audit-prompt.XXXXXX")"

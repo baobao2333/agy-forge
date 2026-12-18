@@ -9,6 +9,18 @@ mkdir -p "$state"
 
 PI_MODEL="${PI_MODEL:-openai/gpt-6.2-sol}"
 PI_LIGHT_MODEL="${PI_LIGHT_MODEL:-openai/gpt-6.2-sol}"
+
+_exec_model_env_set="${PI_EXEC_MODEL+1}"
+_exec_thinking_env_set="${PI_EXEC_THINKING+1}"
+if [ -z "$_exec_model_env_set" ] && [ -f "$task/model" ]; then
+  _task_model="$(head -1 "$task/model" | tr -d '[:space:]')"
+  [ -n "$_task_model" ] && PI_EXEC_MODEL="$_task_model"
+fi
+if [ -z "$_exec_thinking_env_set" ] && [ -f "$task/thinking" ]; then
+  _task_thinking="$(head -1 "$task/thinking" | tr -d '[:space:]')"
+  [ -n "$_task_thinking" ] && PI_EXEC_THINKING="$_task_thinking"
+fi
+
 PI_EXEC_MODEL="${PI_EXEC_MODEL:-openai/gpt-6.2-sol}"
 PI_EXEC_THINKING="${PI_EXEC_THINKING:-xhigh}"
 SOL_MAX_PROCS="${SOL_MAX_PROCS:-2}"
@@ -17,16 +29,26 @@ FORGE_SCHED_DIR="${FORGE_SCHED_DIR:-$FORGE/logs/.sched}"
 
 if [ -z "${PI_EXEC_FALLBACK_MODEL:-}" ]; then
   if [ "$PI_EXEC_MODEL" = "openai/gpt-6.2-sol" ]; then
-    PI_EXEC_FALLBACK_MODEL="openai/gpt-6.2-astra"
+    PI_EXEC_FALLBACK_MODEL="openai/gpt-6.3-astra"
   else
     PI_EXEC_FALLBACK_MODEL="openai/gpt-6.2-sol"
   fi
 fi
-PI_REVIEW_LOGIC_MODEL="${PI_REVIEW_LOGIC_MODEL:-openai/gpt-6.2-astra}"
+PI_REVIEW_LOGIC_MODEL="${PI_REVIEW_LOGIC_MODEL:-openai/gpt-6.3-astra}"
 PI_REVIEW_STYLE_MODEL="${PI_REVIEW_STYLE_MODEL:-openai/gpt-6.2-sol}"
 PI_REVIEW_THINKING="${PI_REVIEW_THINKING:-high}"
 PI_REVIEW_MODEL="${PI_REVIEW_MODEL:-$PI_REVIEW_LOGIC_MODEL}"
-PI_AUDIT_MODEL="${PI_AUDIT_MODEL:-openai/gpt-6.2-astra}"
+PI_AUDIT_MODEL="${PI_AUDIT_MODEL:-openai/gpt-6.3-astra}"
+PI_AUDIT_THINKING="${PI_AUDIT_THINKING:-high}"
+
+FORGE_EXEC_SYSTEM_PROMPT="${FORGE_EXEC_SYSTEM_PROMPT:-You are an autonomous non-interactive software engineering agent running inside Forge.
+Follow repository conventions and project instructions (AGENTS.md) in the workspace.
+Bias toward action within scope: verify changes by running checks, and if your chosen approach hits an obstacle within task scope, pivot to another approach and continue unless the spec, an applicable policy, or a genuine technical dependency independently requires that condition. Never silently substitute a different deliverable.
+Keep output concise and factual; omit greetings, emojis, and conversational filler.}"
+
+FORGE_REVIEW_SYSTEM_PROMPT="${FORGE_REVIEW_SYSTEM_PROMPT:-You are an independent, read-only technical auditor running inside Forge. Never modify files.
+Evaluate every claim, diff, and assumption on verified evidence from code, data, or arithmetic. When reasoning holds, pass or defend it; when evidence contradicts an assumption, challenge it directly with exact proof.
+Distinguish investigation context from your final output: omit search traces, internal deliberations, greetings, emojis, and boilerplate, and strictly follow the requested output format.}"
 
 AGY_BIN="${AGY_BIN:-$(command -v agy 2>/dev/null || echo "$HOME/.local/bin/agy")}"
 AGY_ARBITER_AGENT="${AGY_ARBITER_AGENT:-pragmatic-arbiter}"
@@ -36,18 +58,24 @@ ARBITER_MIN_ROUND="${ARBITER_MIN_ROUND:-1}"
 ARBITER_TIMEOUT="${ARBITER_TIMEOUT:-420}"
 TOP_AUDIT="${TOP_AUDIT:-0}"
 
-# pi_run <timeout_s> <log> <pi args...>: run pi non-interactively with a hard timeout
+# pi_run <timeout_s> <log> <pi args...>: run pi non-interactively with headless prompt/tool isolation and hard timeout
 pi_run() {
   local to="$1" log="$2"; shift 2
-  local margs=()
-  local has_model=0 arg
+  local margs=() sargs=()
+  local has_model=0 has_sys=0 arg
   for arg in "$@"; do
-    if [ "$arg" = "--model" ]; then has_model=1; break; fi
+    [ "$arg" = "--model" ] && has_model=1
+    [ "$arg" = "--system-prompt" ] && has_sys=1
   done
   if [ "$has_model" = 0 ] && [ -n "${PI_MODEL:-}" ]; then
     margs=(--model "$PI_MODEL")
   fi
-  perl -e 'alarm shift; exec @ARGV' "$to" pi -p --mode json ${margs[@]+"${margs[@]}"} "$@" > "$log" 2>&1
+  if [ "$has_sys" = 0 ]; then
+    sargs=(--system-prompt "${FORGE_PI_SYSTEM_PROMPT:-$FORGE_REVIEW_SYSTEM_PROMPT}")
+  fi
+  perl -e 'alarm shift; exec @ARGV' "$to" pi -p --mode json \
+    --no-skills --no-prompt-templates --no-themes --no-mcp \
+    ${sargs[@]+"${sargs[@]}"} ${margs[@]+"${margs[@]}"} "$@" > "$log" 2>&1
 }
 
 # lasttext <log>: final assistant text from a pi json event stream (ignores non-JSON warning lines)

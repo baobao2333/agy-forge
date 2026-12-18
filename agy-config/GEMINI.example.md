@@ -43,9 +43,10 @@
 - Include concise, genuine recognition of concrete engineering strengths when dispatching/following up with subagents and `forge` workers; `pragmatic-arbiter` emits `praise_zh` recognizing both the executor and L1 reviewers.
 
 ## Subscription-First Paid-API Thrift & Concurrency-Scheduled Coding Delegation (via `forge`)
-- **Subscription-First**: Native subscription models/subagents and OAuth subscription models (`openai/gpt-6.2-sol`, `openai/gpt-6.2-astra`) are primary channels; per-token paid API keys are off-limits by default unless subscription-backed channels genuinely cannot complete the task.
-- **Top-Level Concurrency Routing (`SOL_MAX_PROCS=2`)**:
+- **Subscription-First**: Native subscription models/subagents and OAuth subscription models (`openai/gpt-6.2-sol`, `openai/gpt-6.3-astra`) are primary channels; per-token paid API keys are off-limits by default unless subscription-backed channels genuinely cannot complete the task.
+- **Top-Level Concurrency Routing (`SOL_MAX_PROCS=2`, shared across Forge executor models)**:
   - Check `~/forge/bin/sched status --json` before dispatching planned coding work:
-    1. **`saturated == false`**: Dispatch to `~/forge/bin/run <id>` (`openai/gpt-6.2-sol` at `--thinking xhigh` + `ultrafast`; L0/transport fallback `PI_EXEC_FALLBACK_MODEL=openai/gpt-6.2-astra`).
+    1. **`saturated == false`**: Dispatch to `~/forge/bin/run <id>` (everyday slices default to `openai/gpt-6.2-sol` at `--thinking xhigh` + `ultrafast`; complex cross-service/migration/visual tasks can route per task via `tasks/<id>/model` = `openai/gpt-6.3-astra` at `high`/`xhigh` + `fast`; distinct L0/transport fallback `openai/gpt-6.3-astra` <-> `openai/gpt-6.2-sol`).
     2. **`saturated == true` (`recommended_dispatch == "agy-subagent"`)**: Switch at the top level to execute overflow tasks internally via native `invoke_subagent` (`TypeName: "self"`, `Workspace: "share"` or isolated git worktree) and run `check.sh` directly.
+  - Inside `~/forge`, headless Pi runs isolate global interactive prompts/skills via lean `--system-prompt` + `--no-skills --no-prompt-templates --no-themes --no-mcp` (keeping repo `AGENTS.md` active); L1 review runs `openai/gpt-6.3-astra` (logic) + `openai/gpt-6.2-sol` (style/security) at `--thinking high`; Stage 1 (`stage1-audit`) and Stage 2 (`mr-review`) run `openai/gpt-6.3-astra` (`high` default, `--thinking xhigh` for high-stakes MRs).
 - **Direct Edits on Simple Tasks**: Execute localized deterministic tweaks (<30 lines with clear local verification) directly without spinning up `forge`.

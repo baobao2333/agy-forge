@@ -12,9 +12,9 @@ export TMPDIR="$sandbox/tmp" MOCK_ROOT="$root" PATH="$sandbox/mocks:$PATH"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_NAME=Forge GIT_COMMITTER_NAME=Forge
 export GIT_AUTHOR_EMAIL=forge@example.invalid GIT_COMMITTER_EMAIL=forge@example.invalid
-export PI_EXEC_MODEL=openai/gpt-6.2-sol PI_EXEC_FALLBACK_MODEL=openai/gpt-6.2-astra
-export PI_REVIEW_LOGIC_MODEL=openai/gpt-6.2-astra PI_REVIEW_STYLE_MODEL=openai/gpt-6.2-sol
-export PI_REVIEW_MODEL="$PI_REVIEW_LOGIC_MODEL" PI_AUDIT_MODEL=openai/gpt-6.2-astra
+export PI_EXEC_MODEL=openai/gpt-6.2-sol PI_EXEC_FALLBACK_MODEL=openai/gpt-6.3-astra
+export PI_REVIEW_LOGIC_MODEL=openai/gpt-6.3-astra PI_REVIEW_STYLE_MODEL=openai/gpt-6.2-sol
+export PI_REVIEW_MODEL="$PI_REVIEW_LOGIC_MODEL" PI_AUDIT_MODEL=openai/gpt-6.3-astra
 export PI_LIGHT_MODEL=openai/gpt-6.2-sol
 export REVIEW_MODE=multi FRESH_ROUNDS=1 MAX_ROUNDS=3 TOP_AUDIT_LIGHT=0 TOP_AUDIT=1
 unset FORGE_GATE_HEAD
@@ -34,6 +34,8 @@ from pathlib import Path
 args = sys.argv[1:]
 prompt = args[-1]
 model = args[args.index("--model") + 1]
+for required_flag in ("--system-prompt", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-mcp"):
+    assert required_flag in args, f"missing headless isolation flag {required_flag}: {args}"
 root = Path(os.environ["MOCK_ROOT"])
 id = Path.cwd().name
 record = root / "records" / id
@@ -105,8 +107,10 @@ if "--session-id" in args:
 
 round = int((record / "round").read_text())
 if prompt.startswith("你是 forge 流程中的 L2"):
+    assert "--thinking" in args, f"audit must pass explicit --thinking: {args}"
     (record / "audit.prompt").write_text(prompt)
     (record / "audit.model").write_text(model)
+    (record / "audit.thinking").write_text(args[args.index("--thinking") + 1])
     emit(verdict="approve", summary_zh="audit checked", arch_risks=[], premise="audit premise")
     sys.exit(0)
 
@@ -484,7 +488,7 @@ contains 'speculative switch' "$r/exec-3.prompt"
 contains 'openai/gpt-6.2-sol' "$r/exec-3.model"
 make_task fallback fallback
 MAX_ROUNDS=2 run_expect 0 fallback
-contains 'openai/gpt-6.2-astra' "$root/records/fallback/exec-2.model"
+contains 'openai/gpt-6.3-astra' "$root/records/fallback/exec-2.model"
 absent "$root/logs/fallback/review-1.json"
 
 # 7. Reviewer crash retries even with valid JSON, then blocks rather than silently passing.
@@ -642,7 +646,7 @@ run_expect 0 099-first-owner
 make_task tfail transport-failover
 FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=2 FRESH_ROUNDS=0 run_expect 0 tfail
 contains 'openai/gpt-6.2-sol' "$root/records/tfail/exec-1.model"
-contains 'openai/gpt-6.2-astra' "$root/records/tfail/exec-2.model"
+contains 'openai/gpt-6.3-astra' "$root/records/tfail/exec-2.model"
 contains 'xhigh' "$root/records/tfail/exec-2.thinking"
 contains 'public forge task specification' "$root/records/tfail/exec-2.prompt"
 
@@ -752,4 +756,117 @@ contains 'no High/Medium issues remain' "$sandbox/mr-retry.out"
 contains 'attempt 1/2 failed or timed out' "$sandbox/mr-retry.err"
 [ "$(cat "$sandbox/mr.count")" = "2" ] || fail "expected mr-review to retry once after timeout"
 
-echo 'arbiter pipeline: all 11 offline scenarios passed'
+# 12. GPT-6.3 Astra per-task model/thinking routing, shared slot leasing, distinct fallback, headless flags, and thinking validation.
+make_task astra-fallback fallback
+printf 'openai/gpt-6.3-astra\n' > "$root/tasks/astra-fallback/model"
+printf 'high\n' > "$root/tasks/astra-fallback/thinking"
+(
+  unset PI_EXEC_MODEL PI_EXEC_THINKING PI_EXEC_FALLBACK_MODEL
+  FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=1 MAX_ROUNDS=2 run_expect 0 astra-fallback
+)
+contains 'openai/gpt-6.3-astra' "$root/records/astra-fallback/exec-1.model"
+contains 'high' "$root/records/astra-fallback/exec-1.thinking"
+contains 'openai/gpt-6.2-sol' "$root/records/astra-fallback/exec-2.model"
+contains 'sched=astra(slot=1/1)' "$root/logs/astra-fallback/round-1.txt"
+contains 'sched=sol(slot=1/1)' "$root/logs/astra-fallback/round-2.txt"
+contains 'sole writable file outside' "$root/records/astra-fallback/exec-1.prompt"
+
+# Mixed Sol + Astra contention shares the single SOL_MAX_PROCS=1 slot cleanly, and env overrides task files.
+make_task mixed-sol sched-queue
+make_task mixed-astra sched-queue
+printf 'openai/gpt-6.3-astra\n' > "$root/tasks/mixed-astra/model"
+printf 'medium\n' > "$root/tasks/mixed-astra/thinking"
+(
+  unset PI_EXEC_MODEL PI_EXEC_THINKING PI_EXEC_FALLBACK_MODEL
+  FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=1 FORGE_EXEC_SCHED=wait \
+    "$root/bin/batch" --jobs 2 mixed-sol mixed-astra > "$sandbox/mixed-batch.out" \
+    || { cat "$sandbox/mixed-batch.out" >&2; fail 'mixed sol+astra batch failed'; }
+)
+json '.saturated == true and .recommended_dispatch == "agy-subagent"' "$root/records/mixed-astra/live-status.json"
+contains 'medium' "$root/records/mixed-astra/exec-1.thinking"
+sm_sol="$(cat "$root/logs/mixed-sol/summary.txt")"
+sm_astra="$(cat "$root/logs/mixed-astra/summary.txt")"
+if echo "$sm_sol" | grep -q 'sched=sol(slot=1/1)'; then
+  contains 'sched=astra(waited=' "$root/logs/mixed-astra/summary.txt"
+elif echo "$sm_astra" | grep -q 'sched=astra(slot=1/1)'; then
+  contains 'sched=sol(waited=' "$root/logs/mixed-sol/summary.txt"
+else
+  fail "expected mixed sol+astra contention to share SOL_MAX_PROCS=1"
+fi
+
+# Env override takes precedence over tasks/<id>/model and tasks/<id>/thinking.
+make_task env-wins pass
+printf 'openai/gpt-6.3-astra\n' > "$root/tasks/env-wins/model"
+printf 'low\n' > "$root/tasks/env-wins/thinking"
+PI_EXEC_MODEL=openai/gpt-6.2-sol PI_EXEC_THINKING=high run_expect 0 env-wins
+contains 'openai/gpt-6.2-sol' "$root/records/env-wins/exec-1.model"
+contains 'high' "$root/records/env-wins/exec-1.thinking"
+
+# Pre-launch saturation reject and queue-wait timeout abort bin/run immediately without running gate or swapping models.
+make_task hold-slot sigterm
+FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=1 "$root/bin/run" hold-slot > "$root/records/hold-slot/run.out" 2> "$root/records/hold-slot/run.err" &
+hold_pid=$!
+for _ in $(seq 1 80); do [ -f "$root/records/hold-slot/running" ] && break; sleep 0.05; done
+[ -f "$root/records/hold-slot/running" ] || fail 'hold-slot never reached running state'
+make_task run-reject pass
+FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=1 FORGE_EXEC_SCHED=reject MAX_ROUNDS=2 run_expect 1 run-reject
+contains 'ESCALATE  failed after 1 round(s) (gpt-slots-saturated: dispatch via AGY native subagent)' "$root/logs/run-reject/summary.txt"
+absent "$root/records/run-reject/exec-1.model"
+absent "$root/records/run-reject/exec-2.model"
+make_task run-qtimeout pass
+printf 'openai/gpt-6.3-astra\n' > "$root/tasks/run-qtimeout/model"
+(
+  unset PI_EXEC_MODEL PI_EXEC_THINKING PI_EXEC_FALLBACK_MODEL
+  FORGE_SCHED_DIR="$sched_dir" SOL_MAX_PROCS=1 FORGE_EXEC_SCHED=wait EXEC_TIMEOUT=1 MAX_ROUNDS=2 run_expect 1 run-qtimeout
+)
+contains 'ESCALATE  failed after 1 round(s) (slot-wait-timeout: timed out waiting for free GPT execution slot)' "$root/logs/run-qtimeout/summary.txt"
+contains 'exec_model=openai/gpt-6.3-astra' "$root/logs/run-qtimeout/summary.txt"
+absent "$root/records/run-qtimeout/exec-1.model"
+absent "$root/records/run-qtimeout/exec-2.model"
+kill -TERM "$hold_pid"
+wait "$hold_pid" 2>/dev/null || true
+absent "$root/logs/hold-slot/run.lock"
+
+make_task bad-thinking pass
+printf 'openai/gpt-6.3-astra\n' > "$root/tasks/bad-thinking/model"
+printf 'minimal\n' > "$root/tasks/bad-thinking/thinking"
+bad_th_rc=0
+(
+  unset PI_EXEC_MODEL PI_EXEC_THINKING PI_EXEC_FALLBACK_MODEL
+  "$root/bin/run" bad-thinking > "$sandbox/bad-th.out" 2> "$sandbox/bad-th.err"
+) || bad_th_rc=$?
+[ "$bad_th_rc" = 1 ] || fail "expected invalid GPT-6.3 thinking level to fail with rc=1, got $bad_th_rc"
+contains 'unsupported thinking level' "$sandbox/bad-th.err"
+absent "$root/worktrees/bad-thinking"
+
+inspect_mock_dir="$sandbox/inspect-mocks"
+mkdir -p "$inspect_mock_dir"
+cat > "$inspect_mock_dir/pi" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+Path(os.environ["INSPECT_ARGS_FILE"]).write_text(json.dumps(sys.argv[1:]))
+_ = sys.stdin.read()
+if os.environ.get("INSPECT_KIND") == "stage1":
+    print('{"verdict":"pass","material_flaws":[],"decision_tradeoffs":[]}')
+else:
+    print("Clean diff: no High/Medium issues remain.")
+PY
+chmod +x "$inspect_mock_dir/pi"
+
+PATH="$inspect_mock_dir:$PATH" INSPECT_ARGS_FILE="$sandbox/s1-args.json" INSPECT_KIND=stage1 \
+  "$root/bin/stage1-audit" --no-tools <<< "Draft" > "$sandbox/s1-inspect.json"
+json 'index("--model") as $i | .[$i+1] == "openai/gpt-6.3-astra" and any(.[]; . == "--system-prompt") and any(.[]; . == "--no-skills") and any(.[]; . == "--no-mcp") and any(.[]; . == "--no-context-files")' "$sandbox/s1-args.json"
+
+PATH="$inspect_mock_dir:$PATH" INSPECT_ARGS_FILE="$sandbox/mr-args.json" INSPECT_KIND=mr \
+  "$root/bin/mr-review" "$root" HEAD~1 HEAD --thinking xhigh > "$sandbox/mr-inspect.out"
+json 'index("--model") as $i | index("--thinking") as $t | .[$i+1] == "openai/gpt-6.3-astra" and .[$t+1] == "xhigh" and any(.[]; . == "--system-prompt") and any(.[]; . == "--no-skills") and any(.[]; . == "--no-mcp")' "$sandbox/mr-args.json"
+
+bad_s1_rc=0
+"$root/bin/stage1-audit" --no-tools --thinking none <<< "Draft" >/dev/null 2>"$sandbox/bad-s1.err" || bad_s1_rc=$?
+[ "$bad_s1_rc" = 2 ] || fail "expected stage1-audit --thinking none to fail with rc=2, got $bad_s1_rc"
+bad_mr_rc=0
+"$root/bin/mr-review" "$root" HEAD~1 HEAD --thinking minimal >/dev/null 2>"$sandbox/bad-mr.err" || bad_mr_rc=$?
+[ "$bad_mr_rc" = 2 ] || fail "expected mr-review --thinking minimal to fail with rc=2, got $bad_mr_rc"
+
+echo 'arbiter pipeline: all 12 offline scenarios passed'

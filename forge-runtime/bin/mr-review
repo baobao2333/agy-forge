@@ -1,13 +1,13 @@
 #!/bin/bash
-# Standalone pre-push / pre-MR independent diff audit by GPT-6.2-Astra with read-only repo tools.
+# Standalone pre-push / pre-MR independent diff audit by GPT-6.3-Astra with read-only repo tools.
 # Works for both forge branches and direct-edit branches before pushing or opening an MR.
 #
 # Usage:
-#   bash ~/forge/bin/mr-review <repo_path> <base_ref> <head_ref> [--focus "<audit focus>"] [--peer <repo_path>:<ref>] [--spec <spec_file>] [--arbiter <arbiter_json>]
+#   bash ~/forge/bin/mr-review <repo_path> <base_ref> <head_ref> [--focus "<audit focus>"] [--peer <repo_path>:<ref>] [--spec <spec_file>] [--arbiter <arbiter_json>] [--thinking <low|medium|high|xhigh|max>]
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
-  echo "usage: mr-review <repo_path> <base_ref> <head_ref> [--focus <text>] [--peer <repo>:<ref>] [--spec <file>] [--arbiter <file>]" >&2
+  echo "usage: mr-review <repo_path> <base_ref> <head_ref> [--focus <text>] [--peer <repo>:<ref>] [--spec <file>] [--arbiter <file>] [--thinking <level>]" >&2
   exit 2
 fi
 
@@ -20,6 +20,7 @@ FOCUS=""
 SPEC_FILE=""
 ARBITER_FILES=()
 PEERS=()
+THINKING_OVERRIDE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --focus)
@@ -38,6 +39,10 @@ while [ "$#" -gt 0 ]; do
       ARBITER_FILES+=("${2:?missing --arbiter argument}")
       shift 2
       ;;
+    --thinking)
+      THINKING_OVERRIDE="${2:?missing --thinking argument}"
+      shift 2
+      ;;
     *)
       echo "unknown option: $1" >&2
       exit 2
@@ -45,10 +50,22 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-REVIEW_MODEL="${PI_MR_REVIEW_MODEL:-openai/gpt-6.2-astra}"
-REVIEW_THINKING="${PI_MR_REVIEW_THINKING:-high}"
+REVIEW_MODEL="${PI_MR_REVIEW_MODEL:-openai/gpt-6.3-astra}"
+REVIEW_THINKING="${THINKING_OVERRIDE:-${PI_MR_REVIEW_THINKING:-high}}"
+if [[ "$REVIEW_MODEL" == openai/gpt-6.2-* || "$REVIEW_MODEL" == openai/gpt-6.3-* ]]; then
+  case "$REVIEW_THINKING" in
+    low|medium|high|xhigh|max) ;;
+    *)
+      echo "mr-review: unsupported thinking level '$REVIEW_THINKING' for $REVIEW_MODEL (use low|medium|high|xhigh|max)" >&2
+      exit 2
+      ;;
+  esac
+fi
 MR_REVIEW_TIMEOUT="${MR_REVIEW_TIMEOUT:-420}"
 MR_REVIEW_RETRIES="${MR_REVIEW_RETRIES:-1}"
+MR_SYSTEM_PROMPT="${FORGE_REVIEW_SYSTEM_PROMPT:-You are an independent, read-only technical auditor running inside Forge. Never modify files.
+Evaluate every claim, diff, and assumption on verified evidence from code, data, or arithmetic. When reasoning holds, pass or defend it; when evidence contradicts an assumption, challenge it directly with exact proof.
+Distinguish investigation context from your final output: omit search traces, internal deliberations, greetings, emojis, and boilerplate, and strictly follow the requested output format.}"
 
 WT="$(mktemp -d "${TMPDIR:-/tmp}/forge-mr-review.XXXXXX")"
 DIFF_FILE="$(mktemp "${TMPDIR:-/tmp}/forge-mr-diff.XXXXXX")"
@@ -105,16 +122,21 @@ done
 cd "$WT"
 {
   cat <<EOF
-You are an independent senior code reviewer performing a de-biased pre-MR audit of \`${BASE_REF}..${HEAD_REF}\`. Thank you for your sharp, constructive review!
+You are an independent senior code reviewer performing a de-biased pre-MR audit of \`${BASE_REF}..${HEAD_REF}\` for the engineering lead making the merge/push decision. Thank you for your sharp, constructive review!
 Read-only worktree of \`${HEAD_REF}\`: ${WT}
 ${peer_notes:+Cross-repo read-only checkouts:${peer_notes}}
 
-Mandatory audit protocol (do NOT trust assumptions — verify in real code using read/grep/find/ls):
-1. Trace ALL downstream callers and shared entrypoints of every modified function, default parameter, route, config table, or schema (e.g., search, recommendations, push, sub-tabs, background jobs, legacy paths).
-2. Attack edge cases: small/empty datasets, fallback/default paths, cursor/state compatibility across rolling deploys, schema/config validation (unknown keys, duplicate keys, wrong types), and security/isolation boundaries.
-3. Verify cross-repo / client-server contracts directly against any provided peer repo checkout; flag unverified cross-repo premises explicitly.
-4. Report concrete defects with exact \`file:line\` references. High/Medium are blocking ONLY for unmet spec.md requirements or spec-gaming; grep-verified regressions in reachable downstream callers; transaction, state, data, or UI corruption under a single realistic runtime fault (normal network retry/timeout, token expiry during retry, empty/small datasets, app restart); or security/isolation flaws reachable in production configuration. Do NOT flag explicit product/UX design choices from \`spec.md\` as defects, and do NOT re-open items already dismissed in prior business arbitration unless you verify a concrete new cross-repo or integration caller regression.
-5. Rate as Low (non-blocking): compound low-probability faults not required by spec.md (mid-action AB group flip plus undrained rolling-deploy worker skew), assuming production-enforced auth/security switches are off in debug/legacy modes, synthetic extreme internal-admin inputs (1e308, NaN) unreachable from user traffic, and unrequested new persistence schemas for theoretical compatibility races. Ignore cosmetic nitpicks; open with 1 concise sentence recognizing specific well-crafted engineering choices in this diff, and state explicitly if no High/Medium issues remain.
+Verification & independent judgment protocol (verify in real code via read/grep/find/ls — never guess):
+1. Trace downstream callers and shared entrypoints of every modified function, default parameter, route, config table, or schema.
+2. Check realistic edge cases: empty/small datasets, fallback/default paths, rolling-deploy cursor/state compatibility, config/schema validation, and production security/isolation boundaries.
+3. Verify cross-repo / client-server contracts directly in any provided peer repo checkout; flag unverified cross-repo premises explicitly.
+4. Blocking High/Medium ONLY for: unmet spec.md requirements or spec-gaming; grep-verified regressions in reachable downstream callers; transaction, state, data, or UI corruption under a single realistic runtime fault (normal network retry/timeout, token expiry during retry, empty/small datasets, app restart); or production-reachable security/isolation flaws. Cite exact \`file:line\`. Do NOT flag explicit product/UX choices from \`spec.md\`, and do NOT re-open items dismissed in prior business arbitration without new concrete caller/cross-repo proof.
+5. Non-blocking Low: compound low-probability multi-fault coincidences not required by spec.md, assuming production-enforced auth/security switches are off, synthetic internal-admin extremes (1e308, NaN) unreachable from user traffic, and unrequested new persistence schemas for theoretical races.
+
+Output contract (audience: engineering lead deciding merge readiness):
+- Open with 1 concise sentence recognizing specific well-crafted engineering choices in this diff.
+- Lead with concrete High/Medium findings (or state explicitly that no High/Medium issues remain if the diff holds up on evidence — do not manufacture objections).
+- Omit tool-search play-by-play, internal deliberations, and cosmetic nitpicks.
 ${FOCUS:+
 Additional audit focus:
 ${FOCUS}
@@ -140,7 +162,9 @@ while [ "$attempt" -le "$max_attempts" ]; do
   : > "$OUT_FILE"
   rc=0
   perl -e 'alarm shift; exec @ARGV' "$MR_REVIEW_TIMEOUT" \
-    pi -p --no-session --tools read,grep,find,ls --model "$REVIEW_MODEL" --thinking "$REVIEW_THINKING" \
+    pi -p --no-session --no-skills --no-prompt-templates --no-themes --no-mcp \
+    --system-prompt "$MR_SYSTEM_PROMPT" \
+    --tools read,grep,find,ls --model "$REVIEW_MODEL" --thinking "$REVIEW_THINKING" \
     < "$PROMPT_FILE" > "$OUT_FILE" || rc=$?
   if [ "$rc" -eq 0 ] && [ -s "$OUT_FILE" ]; then
     cat "$OUT_FILE"
