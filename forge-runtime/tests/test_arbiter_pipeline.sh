@@ -286,8 +286,9 @@ if mode == "timeout":
     sys.exit(24)
 if mode == "transient-eof":
     marker = record / "eof-seen"
-    if not marker.exists():
-        marker.touch()
+    seen = int(marker.read_text()) if marker.exists() else 0
+    if seen < 2:
+        marker.write_text(str(seen + 1))
         print('error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF', file=sys.stderr)
         sys.exit(1)
 if mode == "invalid":
@@ -471,9 +472,9 @@ echo partial-fix > "$r/mode"
 arbiter_expect 0 accept 2
 json '.decision == "narrow_fix" and [.must_fix[].id] == ["I1","I2"] and .must_fix[0].msg == "targeted fix"' "$s/arbiter-2.json"
 echo transient-eof > "$r/mode"
-arbiter_expect 0 accept 2
+ARBITER_EOF_BACKOFFS="0.05 0.1" arbiter_expect 0 accept 2
 json '.decision == "accept_as_is"' "$s/arbiter-2.json"
-[ -f "$r/eof-seen" ] || fail "transient-eof did not trigger first-attempt EOF"
+[ "$(cat "$r/eof-seen" 2>/dev/null)" = "2" ] || fail "transient-eof did not exercise 2-step EOF retry"
 for mode in missing invalid no-evidence cli-error bad-fix rebutted-fix; do
   echo "$mode" > "$r/mode"
   arbiter_expect 1 accept 2

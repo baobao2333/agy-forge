@@ -308,13 +308,17 @@ else
   }
   run_agy_once
   arb_rc=$?
-  # Retry once on confirmed 0-turn pre-execution auth/endpoint EOF glitches (never on timeouts).
-  if [ "$arb_rc" != 0 ] && [ "$arb_rc" != 3 ] && [ "$arb_rc" != 142 ] \
-    && grep -qE 'Eligibility check failed|oauth2/v2/userinfo.*EOF|loadCodeAssist.*EOF' "$state/arbiter-$round.err" 2>/dev/null; then
-    sleep 1
-    run_agy_once
-    arb_rc=$?
-  fi
+  # Retry up to twice (1s, 3s backoff) on confirmed 0-turn pre-execution auth/endpoint EOF or reset glitches (never on timeouts).
+  for _arb_wait in ${ARBITER_EOF_BACKOFFS:-1 3}; do
+    if [ "$arb_rc" != 0 ] && [ "$arb_rc" != 3 ] && [ "$arb_rc" != 142 ] \
+      && grep -qE 'Eligibility check failed|oauth2/v2/userinfo.*EOF|loadCodeAssist.*EOF|connection reset by peer|TLS handshake timeout' "$state/arbiter-$round.err" "$raw_tmp" 2>/dev/null; then
+      sleep "$_arb_wait"
+      run_agy_once
+      arb_rc=$?
+    else
+      break
+    fi
+  done
   cp -f "$raw_tmp" "$raw_archive" 2>/dev/null || true
   [ "$arb_rc" = 0 ] || error="agy exited $arb_rc"
 fi
