@@ -78,6 +78,7 @@ flowchart TD
 - [`agy-config/GEMINI.example.md`](agy-config/GEMINI.example.md)：AGY 顶层全局协作规范模板（含两阶段对抗门禁、情绪价值规范、Forge 调度规则与工具链自检原则）。
 - [`agents/pragmatic-arbiter.md`](agents/pragmatic-arbiter.md)：`pragmatic-arbiter`（Gemini 4 Carbon Medium）务实业务仲裁 Agent 定义。
 - [`skills/forge/SKILL.md`](skills/forge/SKILL.md)：`forge` 技能定义（Frame -> Plan -> Scheduled Dispatch -> Accept）。
+- [`skills/design-principles/SKILL.md`](skills/design-principles/SKILL.md)、[`skills/project-goals/SKILL.md`](skills/project-goals/SKILL.md)、[`skills/empirical-research/SKILL.md`](skills/empirical-research/SKILL.md)：派单前按需加载的三项顶层决策技能（行为与审查取舍、指标冲突与放量门槛、竞争假设证伪）。
 - [`skills/restart/SKILL.md`](skills/restart/SKILL.md) 与 [`scripts/agy-restart.py`](scripts/agy-restart.py)：`/restart` 原地无缝会话重启技能与独立守护脚本（轮询当前轮次进入 `RUN_STATE_IDLE` 后安全退出并在原终端恢复同一会话）。
 - [`forge-runtime/`](forge-runtime/README.md)：完整可运行的 `forge` 核心引擎、零外部依赖 Pi 扩展与离线全链路测试套件（`bin/sched`、`bin/run`、`bin/gate`、`bin/review`、`bin/arbiter`、`bin/mr-review`、`bin/stage1-audit`、`bin/audit`、`bin/batch`、`ext/forge-harness.ts`、`ext/logic.ts`、`tests/test_forge_harness.ts`、`tests/test_arbiter_pipeline.sh`）。
 - [`scripts/agy-daily-retro-remind.py`](scripts/agy-daily-retro-remind.py)：每晚 19:30 自动汇总当日活跃会话、Forge 轮次/耗时与 `metrics.json` 效率账本指标的只读复盘提醒脚本。

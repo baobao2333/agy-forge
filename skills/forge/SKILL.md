@@ -45,6 +45,7 @@ The user names a method ("写个鼠标脚本把 20 个 Excel 拼起来"); what t
 - **Platform first**: what the CDN/proxy/framework already provides (`CF-Connecting-IP`, `ProxyFix`, DB views) beats hand-rolled logic.
 - **Delete before automate**: can the step be removed rather than done faster?
 - **Task suitability**: never dispatch open-ended exploration, UX/aesthetic judgment, or vague intent tasks to Pi. Resolve architecture, state transitions, and exact UI/output contracts in AGY first; give Pi only closed, deterministically verifiable coding slices.
+- **Sibling decision skills (on-demand only)**: load `design-principles` for genuinely open behavioral/review trade-offs, `project-goals` when success metrics or rollout thresholds conflict, or `empirical-research` when an uncertain diagnosis or fix premise needs falsification first; skip all three on settled, well-scoped coding tasks.
 
 If this finds a shorter path or a false premise, stop and tell the user in a few lines: what they asked, what you found (`file:line`), the alternative, the trade-off. Wait for their choice before writing tasks. If nothing turns up, say so in one line and go on.
 
