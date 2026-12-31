@@ -1,0 +1,12 @@
+{
+  "type":"object",
+  "properties":{
+    "groups":{"type":"array","items":{
+      "type":"object","properties":{
+        "members":{"type":"array","items":{"type":"integer"}},
+        "reason":{"type":"string"}
+      },"required":["members","reason"],"additionalProperties":false
+    }}
+  },
+  "required":["groups"],"additionalProperties":false
+}

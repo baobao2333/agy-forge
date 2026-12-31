@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["state", "summary", "question"],
+  "properties": {
+    "state": {"type":"string","enum":["delivered","blocked","need_input"]},
+    "summary": {"type":"string"},
+    "question": {"type":"string"}
+  }
+}

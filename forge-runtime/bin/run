@@ -6,6 +6,13 @@ set -uo pipefail
 id="${1:?usage: run <id>}"
 run_start_ts="$(date +%s)"
 forge_root="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "$id" =~ ^order-[a-f0-9]{20}$ ]] && [ -f "$forge_root/tasks/$id/order.json" ]; then
+  if [ -z "${FORGE_ORDER_REQUEST:-}" ] || ! jq -e --arg req "$FORGE_ORDER_REQUEST" '.request == $req' "$forge_root/tasks/$id/order.json" >/dev/null; then
+    echo "managed work order: use bin/order run $id" >&2
+    exit 1
+  fi
+  unset FORGE_ORDER_REQUEST
+fi
 if [[ "$id" =~ ^([0-9]+)-.+ ]] && [ ! -d "$forge_root/worktrees/$id" ] && [ ! -f "$forge_root/logs/$id/base" ]; then
   num_prefix="${BASH_REMATCH[1]}"
   collision="$(python3 - "$forge_root" "$id" "$num_prefix" <<'PY'

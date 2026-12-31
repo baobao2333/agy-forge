@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""One board request → one native Forge execution. JSON in, JSON out."""
+import fcntl, hashlib, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+TASKS=ROOT/'tasks'
+LOGS=ROOT/'logs'
+PROFILES={
+    'diff':'',
+    'python':"""git diff --name-only -z --diff-filter=ACMR "$base" HEAD -- '*.py' | python3 -I -B -c '
+import sys,os,ast
+for p in sys.stdin.buffer.read().split(b"\\0"):
+    if p:
+        ast.parse(open(p,"rb").read(), filename=os.fsdecode(p))
+'""",
+    'node':"""git diff --name-only -z --diff-filter=ACMR "$base" HEAD -- '*.js' '*.mjs' '*.cjs' |
+while IFS= read -r -d '' file; do node --check "./$file"; done"""
+}
+
+
+def require(value,why):
+    if not value:
+        raise ValueError(why)
+
+
+def read(path):
+    return path.read_text(errors='replace').strip() if path.is_file() else ''
+
+
+def git(repo,*args):
+    p=subprocess.run(['git','-c','core.fsmonitor=false','-C',str(repo),*args],text=True,capture_output=True,
+                     timeout=10,env=dict(os.environ,GIT_OPTIONAL_LOCKS='0',GIT_NO_LAZY_FETCH='1'))
+    require(not p.returncode,'无法核实 Git 分支和版本')
+    return p.stdout.strip()
+
+
+def validate(d):
+    require(isinstance(d,dict) and set(d)==set('ticket request repo base title spec checks scope profile'.split()),'派工字段不完整')
+    for key,limit in dict(ticket=250,request=100,repo=2048,base=64,title=180,spec=9000,profile=12).items():
+        val=d[key]
+        require(isinstance(val,str) and 0<len(val.strip())<=limit and '\x00' not in val and
+                (key=='spec' or len(val.splitlines())==1 and val==val.strip()),'派工字段无效 '+key)
+    require(re.fullmatch(r'[\w:~.-]+',d['ticket']) and re.fullmatch(r'[0-9a-f]{32}',d['request']),'派工标识无效')
+    require(d['profile'] in PROFILES and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',d['base']),'检查类型或基线无效')
+    repo=Path(d['repo'])
+    require(str(repo.resolve())==d['repo'],'仓库路径必须为实际绝对路径')
+    for key in ('checks','scope'):
+        require(isinstance(d[key],list) and 1<=len(d[key])<=60 and all(
+            isinstance(x,str) and x.strip()==x and 0<len(x)<=420 and not any(ord(c)<32 for c in x) for x in d[key]),'派工清单无效 '+key)
+    for name in d['scope']:
+        parts=name.split('/')
+        require(all(p not in ('','.','..','.git','.env') for p in parts) and
+                not any(c in name for c in '\\?[]{}|$!\x60') and ('*' not in name or
+                re.fullmatch(r'[\w./-]+/\*\.[\w.-]+',name)), '范围须为具体相对文件或限定目录和后缀 '+name[:80])
+        require((repo/name).resolve().is_relative_to(repo),'文件指向仓库外')
+    return 'order-'+hashlib.sha256(d['request'].encode()).hexdigest()[:20]
+
+
+def baseline(d):
+    repo=d['repo']
+    require(git(repo,'rev-parse','--show-toplevel')==repo and git(repo,'rev-parse','HEAD')==d['base'],
+            '派工期间项目基线已变化')
+    require(not git(repo,'status','--porcelain'),'仓库存在本地改动，已保护现场')
+
+
+def files(d):
+    script='#!/bin/bash\nset -euo pipefail\nbase='+d['base']+'\ngit diff --check "$base" HEAD\n'+PROFILES[d['profile']]+'\n'
+    return {'order.json':json.dumps(d,ensure_ascii=False,sort_keys=True)+'\n','base_ref':d['base']+'\n',
+            'scope':'\n'.join(d['scope'])+'\n','repo':d['repo']+'\n','check.sh':script,
+            'spec.md':'# '+d['title']+'\n\n'+d['spec']+'\n\n## 验收要求\n'+''.join('- '+x+'\n' for x in d['checks'])}
+
+
+def load(uid):
+    require(re.fullmatch(r'order-[a-f0-9]{20}',uid),'无效的 Forge 子任务')
+    task=TASKS/uid
+    require(task.is_dir() and not task.is_symlink() and not (LOGS/uid).is_symlink(),'未找到本机派工记录')
+    d=json.loads(read(task/'order.json'))
+    require(validate(d)==uid,'派工标识不一致')
+    for name,expected in files(d).items():
+        path=task/name
+        require(not path.is_symlink() and path.read_text()==expected,'派工文件已变化 '+name)
+    return d
+
+
+def prepare(d):
+    uid=validate(d)
+    TASKS.mkdir(exist_ok=True)
+    task=TASKS/uid
+    if not task.exists():
+        baseline(d)
+        with tempfile.TemporaryDirectory(dir=TASKS,prefix='.prepare-') as tmp:
+            for name,content in files(d).items():
+                (Path(tmp)/name).write_text(content)
+            try:
+                Path(tmp).rename(task)
+            except OSError:
+                if not task.exists():
+                    raise
+    require(load(uid)==d,'相同请求号被用于不同派工')
+    return status(uid)
+
+def status(uid):
+    d=load(uid)
+    log=LOGS/uid
+    tree=ROOT/'worktrees'/uid
+    result=dict(id=uid,**{k:d[k] for k in ('ticket','request','repo','base')},worktree=str(tree),
+                head='',round=0,phase='prepared',summary='已准备')
+    def done(phase,note):
+        return dict(result,phase=phase,summary=note[:1000])
+    if not (log/'order.claim').is_file():
+        return result
+    with (log/'order.claim').open() as fp:
+        try:
+            fcntl.flock(fp,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return done('running','正在执行或审查')
+    code=read(log/'order.exit')
+    summary=read(log/'summary.txt')
+    if not code:
+        return done('interrupted','本次执行中断，未重复派发')
+    if code!='0' or not re.search('^READY ',summary,re.M):
+        blocked=bool(re.search('^BLOCKED ',summary,re.M))
+        why=next((s for s in summary.splitlines() if s.startswith(('BLOCKED','ESCALATE'))),'')
+        if blocked:
+            why=json.loads(read(TASKS/uid/'status.json') or '{}').get('note') or why
+        return done('blocked' if blocked else 'failed',why or '执行失败，请查看该子任务的 order.log')
+    head=read(log/'approved_head')
+    metrics=json.loads(read(log/'metrics.json') or '{}')
+    n=metrics.get('rounds')
+    result.update(head=head,round=n)
+    report=read(log/f'round-{n}.txt')
+    review=json.loads(read(log/f'review-{n}.json') or '{}')
+    arbiter=json.loads(read(log/f'arbiter-{n}.json') or '{}')
+    ruled=arbiter.get('decision')=='accept_as_is' and arbiter.get('head_sha')==head and 'arbiter: accept_as_is' in report
+    if not (n and head and head!=d['base'] and read(log/'base')==d['base'] and
+            'head: '+head in report and 'check.sh passed' in report and not re.search('^FAIL ',report,re.M) and
+            review.get('head_sha')==head and (review.get('verdict')=='pass' and 'review: pass' in report or ruled)):
+        return done('failed','缺少同一提交的检查和审查记录')
+    if (tree.resolve()!=tree or not tree.is_dir() or git(tree,'rev-parse','HEAD')!=head or
+        git(tree,'symbolic-ref','--short','HEAD')!='task/'+uid or git(tree,'status','--porcelain') or
+        git(d['repo'],'rev-parse','refs/heads/task/'+uid)!=head or git(tree,'merge-base',head,d['base'])!=d['base']):
+        return done('stale','隔离工作区与审查记录不一致')
+    audit=ruled or re.search(r'^AUDIT |^L2_AUDIT  verdict=(?!pass\b)',summary,re.M)
+    return done('audit' if audit else 'ready',summary[-980:])
+
+
+def run(uid):
+    d=load(uid)
+    log=LOGS/uid
+    log.mkdir(parents=True,exist_ok=True)
+    try:
+        lock=(log/'order.claim').open('x')
+    except FileExistsError:
+        return status(uid)
+    with lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        baseline(d)
+        require(not (ROOT/'worktrees'/uid).exists() and not (log/'base').exists(),'隔离分支已占用')
+        with (log/'order.log').open('wb') as out:
+            rc=subprocess.call([ROOT/'bin/run',uid],cwd=ROOT,env=dict(os.environ,FORGE_ORDER_REQUEST=d['request']),
+                               stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,pass_fds=(lock.fileno(),))
+        (log/'order.exit.tmp').write_text(str(rc))
+        (log/'order.exit.tmp').replace(log/'order.exit')
+    return status(uid)
+
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:
+        args=sys.argv[1:]
+        if args==['prepare']:
+            out=prepare(json.loads(sys.stdin.read(80000)))
+        else:
+            require(len(args)==2 and args[0] in ('status','run'),'使用 order prepare | run ID | status ID')
+            out=(run if args[0]=='run' else status)(args[1])
+        print(json.dumps(out,ensure_ascii=False))
+        sys.exit(1 if args[0]=='run' and out['phase'] not in ('ready','audit','running') else 0)
+    except (ValueError,OSError,subprocess.SubprocessError,KeyError,TypeError,AttributeError) as exc:
+        print(json.dumps(dict(error=str(exc)[:350]),ensure_ascii=False))
+        sys.exit(2)

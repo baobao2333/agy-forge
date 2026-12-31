@@ -1,0 +1,15 @@
+#!/bin/bash
+# One LaunchAgent across all entry points. Keep the runtime attached to this installation.
+set -eu
+export FORGE_HOME="$(cd "$(dirname "$0")/.." && pwd -P)"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+board="$FORGE_HOME/board"
+if [ ! -f "$board/server.py" ]; then
+  board="$HOME/Projects/agent-factory"
+fi
+[ -x "$board/factoryctl" ] || { echo '缺少看板源码，请检查 Forge 安装目录。' >&2; exit 1; }
+case "${1:-status}" in
+  serve) shift; exec python3 -B "$board/server.py" "$@" ;;
+  open|start|status|restart|stop) exec "$board/factoryctl" "$@" ;;
+  *) echo 'usage: bin/board [open|start|status|restart|stop|serve]' >&2; exit 2 ;;
+esac

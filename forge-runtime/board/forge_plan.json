@@ -1,0 +1,20 @@
+{
+  "type":"object","additionalProperties":false,
+  "required":["state","summary","checks","slices"],
+  "properties":{
+    "state":{"type":"string","enum":["execute","already","blocked"]},
+    "summary":{"type":"string"},
+    "checks":{"type":"array","items":{"type":"string"}},
+    "slices":{"type":"array","items":{
+      "type":"object","additionalProperties":false,
+      "required":["project","title","spec","scope","profile"],
+      "properties":{
+        "project":{"type":"integer"},
+        "title":{"type":"string"},
+        "spec":{"type":"string"},
+        "scope":{"type":"array","items":{"type":"string"}},
+        "profile":{"type":"string","enum":["diff","python","node"]}
+      }
+    }}
+  }
+}

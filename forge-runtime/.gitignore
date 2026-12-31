@@ -1,0 +1,8 @@
+tasks/order-*/
+tasks/.prepare-*/
+logs/
+worktrees/
+accept/
+__pycache__/
+*.pyc
+tasks/

@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "properties": {
+    "groups": {"type":"array", "items":{
+      "type":"object",
+      "properties":{
+        "session":{"type":"integer"},
+        "previous":{"type":"integer"},
+        "steps":{"type":"array","items":{"type":"integer"}},
+        "forge":{"type":"array","items":{"type":"string"}},
+        "title":{"type":"string"},
+        "project":{"type":"string"},
+        "summary":{"type":"string"}
+      },
+      "required":["session","previous","steps","forge","title","project","summary"],
+      "additionalProperties":false
+    }}
+  },
+  "required":["groups"],"additionalProperties":false
+}

@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type":"string","enum":["complete","incomplete","blocked"]},
+    "evidence": {"type":"array","items":{"type":"string"}},
+    "validation": {"type":"string"},
+    "summary": { "type": "string" },
+    "done": { "type": "array", "items": { "type": "integer" } },
+    "blocker": { "type": "string" },
+    "next": { "type": "string" }
+  },
+  "required": ["verdict", "summary", "evidence", "validation", "done", "blocker", "next"],
+  "additionalProperties": false
+}

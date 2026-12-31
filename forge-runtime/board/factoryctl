@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Start, stop or remove this user's local dashboard. No root privileges."""
+import json, os, plistlib, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+home=Path.home()
+root=Path(__file__).resolve().parent
+runtime=root.parent if (root.parent/'bin/order').is_file() else home/'forge'
+folder=home/'Library/Application Support/AgentFactory'
+label='local.agent-factory'
+plist=home/'Library/LaunchAgents'/(label+'.plist')
+domain='gui/'+str(os.getuid())
+url='http://127.0.0.1:43821/'
+command=sys.argv[1] if len(sys.argv)>1 else 'status'
+def loaded():
+    return subprocess.run(['/bin/launchctl','print',domain+'/'+label],capture_output=True).returncode==0
+def stop():
+    if loaded():
+        try:
+            with urllib.request.urlopen(url+'api/board',timeout=3) as f:
+                if any(t.get('running') for t in json.load(f)['tickets']):
+                    sys.exit('仍有受管任务，请先在看板停止执行。')
+        except OSError:
+            pass
+        subprocess.run(['/bin/launchctl','bootout',domain+'/'+label],check=True)
+        # launchd can still list the outgoing process briefly after bootout returns.
+        for _ in range(80):
+            if not loaded():
+                break
+            time.sleep(.15)
+        else:
+            sys.exit('服务仍在退出，请稍后再试')
+    if plist.exists() and plistlib.loads(plist.read_bytes()).get('Label')==label:
+        plist.unlink()
+if command in ('stop','restart'):
+    stop()
+if command in ('start','restart','open'):
+    if not loaded():
+        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+        plist.parent.mkdir(parents=True,exist_ok=True)
+        payload={'Label':label,'WorkingDirectory':str(root),'ProgramArguments':[sys.executable,str(root/'server.py')],
+                 'RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False},'ThrottleInterval':10,
+                 'EnvironmentVariables':{'PATH':str(home/'.local/bin')+':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin','HOME':str(home),
+                                         'FORGE_HOME':str(Path(os.environ.get('FORGE_HOME') or runtime).expanduser().resolve())},
+                 'StandardErrorPath':str(folder/'service.log'),'ProcessType':'Background'}
+        plist.write_bytes(plistlib.dumps(payload))
+        plist.chmod(0o600)
+        subprocess.run(['/bin/launchctl','bootstrap',domain,str(plist)],check=True)
+    for _ in range(45):
+        try:
+            with urllib.request.urlopen(url+'api/board',timeout=1) as response:
+                if json.load(response).get('at'):
+                    break
+        except OSError:
+            time.sleep(.25)
+    else:
+        sys.exit('启动失败，请查看 '+str(folder/'service.log'))
+    if command=='open':
+        subprocess.run(['/usr/bin/open',url],check=True)
+if command not in ('start','stop','restart','open','status'):
+    sys.exit('factoryctl start | open | status | stop | restart')
+print('运行中 '+url if loaded() else '已停止')

@@ -1,0 +1,57 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "title",
+    "checks",
+    "priority",
+    "project",
+    "candidates",
+    "reason",
+    "intent",
+    "question"
+  ],
+  "properties": {
+    "title": {
+      "type": "string"
+    },
+    "priority": {
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2
+      ]
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "project": {
+      "type": "string"
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "reason": {
+      "type": "string"
+    },
+    "intent": {
+      "type": "string",
+      "enum": [
+        "implement",
+        "read",
+        "verify",
+        "decision"
+      ]
+    },
+    "question": {
+      "type": "string"
+    }
+  }
+}
